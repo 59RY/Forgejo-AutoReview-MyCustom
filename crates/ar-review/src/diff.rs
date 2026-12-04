@@ -143,7 +143,9 @@ pub fn cap_diff(diff: &str, max_bytes: usize) -> String {
 /// side (`old_side` selects the pre-change file) reaches the range
 /// `line_start..=line_end`, with hunk bodies trimmed to
 /// [`EXCERPT_CONTEXT_LINES`] lines of context around the cited
-/// range. A `line_start` of zero cites a rename or mode change, so
+/// range — except that a change block the trim cuts into is kept
+/// whole, so a cited line never loses the lines it replaced (or
+/// that replaced it). A `line_start` of zero cites a rename or mode change, so
 /// the file header alone is the material. Returns `None` when the
 /// diff holds no material covering the cited lines; callers must
 /// treat such a finding as unverifiable, never as contradicted.
@@ -275,6 +277,14 @@ fn parse_range_start(token: &str) -> Option<u32> {
 /// chosen side, widened by [`EXCERPT_CONTEXT_LINES`]. Returns the
 /// first/last body indexes to keep and whether the kept span
 /// actually covers a cited line.
+///
+/// The widened window is measured on the cited side only, so it
+/// can stop in the middle of the change block a cited line belongs
+/// to — an added line deep in a block would lose the removed lines
+/// it replaced, which are often the finding's whole subject. When
+/// an edge of the span falls inside a change block, the span is
+/// therefore extended over the rest of that block, in both
+/// directions.
 fn select_hunk_lines(
     hunk: &Hunk,
     old_side: bool,
@@ -309,7 +319,45 @@ fn select_hunk_lines(
             }
         }
     }
-    first.map(|start| (start, last, covers))
+    first.map(|start| {
+        let mut span_first = start;
+        let mut span_last = last;
+        if hunk
+            .body
+            .get(span_first)
+            .is_some_and(|line| is_change_line(line))
+        {
+            while span_first > 0
+                && hunk
+                    .body
+                    .get(span_first.saturating_sub(1))
+                    .is_some_and(|line| is_change_line(line))
+            {
+                span_first = span_first.saturating_sub(1);
+            }
+        }
+        if hunk
+            .body
+            .get(span_last)
+            .is_some_and(|line| is_change_line(line))
+        {
+            while hunk
+                .body
+                .get(span_last.saturating_add(1))
+                .is_some_and(|line| is_change_line(line))
+            {
+                span_last = span_last.saturating_add(1);
+            }
+        }
+        (span_first, span_last, covers)
+    })
+}
+
+/// Whether a hunk body line belongs to a change block: a removed
+/// or added line, or the `\` marker line that annotates one (e.g.
+/// "no newline at end of file"). Context lines end a block.
+fn is_change_line(line: &str) -> bool {
+    line.starts_with(['-', '+', '\\'])
 }
 
 /// The old/new line numbers a hunk body line sits on; an added line
@@ -641,6 +689,78 @@ diff --git a/b b/b
         let excerpt = excerpt_for_cited_lines(&diff, "a", false, 2, None)
             .expect("line 2 is a context line of the hunk");
         assert!(excerpt.contains(" line2\n"));
+        // The kept window is the cited line ±5: line 7 is the last
+        // line inside it, line 8 the first one outside.
+        assert!(excerpt.contains(" line7\n"));
+        assert!(!excerpt.contains(" line8\n"));
         assert!(!excerpt.contains(" line30\n"));
+    }
+
+    /// A hunk that replaces twenty lines with twenty new ones.
+    fn replacement_block_diff() -> String {
+        use core::fmt::Write as _;
+        const BLOCK_LINES: u32 = 20;
+        let mut body = String::new();
+        for n in 1..=BLOCK_LINES {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String never returns Err, so there is no error to handle"
+            )]
+            let _ = writeln!(body, "-old{n}");
+        }
+        for n in 1..=BLOCK_LINES {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String never returns Err, so there is no error to handle"
+            )]
+            let _ = writeln!(body, "+new{n}");
+        }
+        format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,20 +1,20 @@\n{body}")
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_keeps_the_removed_lines_a_cited_added_line_replaced() {
+        // Regression: citing new line 10 puts the ±5 window inside
+        // the added block, but the finding is often *about* the
+        // removed lines the block replaced ("this removed the null
+        // check"). The excerpt must keep the whole replacement
+        // block, not only the cited side's window.
+        let excerpt = excerpt_for_cited_lines(&replacement_block_diff(), "a", false, 10, None)
+            .expect("new line 10 is an added line of the hunk");
+        assert!(excerpt.contains("+new10\n"));
+        assert!(excerpt.contains("-old1\n"));
+        assert!(excerpt.contains("-old20\n"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_keeps_the_added_lines_that_replaced_a_cited_removed_line() {
+        // The mirror image on the old side: citing old line 10 must
+        // keep the added block that replaced it.
+        let excerpt = excerpt_for_cited_lines(&replacement_block_diff(), "a", true, 10, None)
+            .expect("old line 10 is a removed line of the hunk");
+        assert!(excerpt.contains("-old10\n"));
+        assert!(excerpt.contains("+new1\n"));
+        assert!(excerpt.contains("+new20\n"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_supports_old_side_citations() {
+        let diff =
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n one\n-old_marker\n+new\n three\n";
+        let excerpt = excerpt_for_cited_lines(diff, "a", true, 2, None)
+            .expect("old line 2 is the removed line of the only hunk");
+        assert!(excerpt.contains("-old_marker\n"));
     }
 }
