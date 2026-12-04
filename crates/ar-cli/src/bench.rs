@@ -823,6 +823,7 @@ fn print_aggregate(agg: &Aggregate, verifier_enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ar_prompts::FindingSide;
     use std::env;
     use std::io::Write as _;
 
@@ -1143,6 +1144,7 @@ mod tests {
                 ReviewFinding {
                     path: "src/auth.rs".into(),
                     line_start: 42,
+                    side: FindingSide::New,
                     line_end: None,
                     severity: ReviewSeverity::Warning,
                     message: "x".into(),
@@ -1152,6 +1154,7 @@ mod tests {
                 ReviewFinding {
                     path: "src/util.rs".into(),
                     line_start: 7,
+                    side: FindingSide::New,
                     line_end: None,
                     severity: ReviewSeverity::Note,
                     message: "y".into(),
@@ -1195,6 +1198,7 @@ mod tests {
                 ReviewFinding {
                     path: "x.rs".into(),
                     line_start: 1,
+                    side: FindingSide::New,
                     line_end: None,
                     severity: ReviewSeverity::Warning,
                     message: "a".into(),
@@ -1204,6 +1208,7 @@ mod tests {
                 ReviewFinding {
                     path: "x.rs".into(),
                     line_start: 1,
+                    side: FindingSide::New,
                     line_end: None,
                     severity: ReviewSeverity::Warning,
                     message: "b".into(),

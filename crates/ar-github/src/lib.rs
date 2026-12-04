@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod app_host;
+mod review_threads;
 pub mod webhook;
 
 #[expect(
@@ -432,6 +433,44 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        thread: &ar_forge::OwnedReviewThread,
+    ) -> Result<(), ar_forge::HostError> {
+        crate::review_threads::ThreadClient::new(&self.client)
+            .resolve_review_thread(
+                owner,
+                repo,
+                pr_number,
+                thread,
+                &self.installation_token,
+                self.identity_timeout,
+            )
+            .await
+    }
+
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        crate::review_threads::ThreadClient::new(&self.client)
+            .owned_review_threads(
+                owner,
+                repo,
+                pr_number,
+                &self.installation_token,
+                self.identity_timeout,
+            )
+            .await
+    }
+
+    #[inline]
     async fn update_pull_request(
         &self,
         owner: &str,
@@ -653,17 +692,13 @@ impl Client {
             .commit_status_progress(&format!("{commit}/statuses"), token)
             .await?;
         progress.extend(checks.into_iter().filter_map(|check| {
-            let state = if check.status != "completed" {
-                CheckProgress::Pending
-            } else if matches!(
-                check.conclusion.as_deref(),
-                Some("success" | "neutral" | "skipped")
-            ) {
-                CheckProgress::Passed
-            } else if check.conclusion.is_some() {
-                CheckProgress::Complete
-            } else {
-                CheckProgress::Pending
+            let state = match (check.status.as_str(), check.conclusion.as_deref()) {
+                ("completed", Some("success" | "neutral" | "skipped")) => CheckProgress::Passed,
+                (
+                    "completed",
+                    Some("action_required" | "cancelled" | "failure" | "stale" | "timed_out"),
+                ) => CheckProgress::Complete,
+                _ => CheckProgress::Pending,
             };
             check
                 .name

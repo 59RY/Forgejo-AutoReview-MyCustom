@@ -1,7 +1,8 @@
 //! Signed GitHub App webhook intake.
 
 use crate::dedup::CheckResult;
-use crate::github_review::{schedule, PullRequestEvent};
+use crate::github_review::{schedule, schedule_comment, PullRequestEvent};
+use crate::webhook::candidate_response;
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
@@ -13,6 +14,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
+use serde::Deserialize;
 
 /// Header carrying the HMAC signature.
 const SIGNATURE_HEADER: &str = "x-hub-signature-256";
@@ -24,11 +26,13 @@ const DELIVERY_HEADER: &str = "x-github-delivery";
 const MAX_PR_PAYLOAD_BYTES: usize = 1 << 20;
 
 /// Fields shared by issue comments and pull request review comments.
-struct MentionEvent<'event> {
+struct CommentEvent<'event> {
     /// Event action, such as `created`.
     action: &'event str,
     /// Comment text.
     body: &'event str,
+    /// Whether this comment is on the automatic follow-up surface.
+    follow_up: bool,
     /// GitHub App installation supplied with the event.
     installation: Option<InstallationRef>,
     /// Pull request number within the repository.
@@ -37,6 +41,28 @@ struct MentionEvent<'event> {
     repository: &'event WebhookRepository,
     /// Account that sent the event.
     sender: &'event WebhookUser,
+}
+
+/// GitHub adds a parent ID only on replies, not on new inline threads.
+#[derive(Deserialize)]
+struct ReviewCommentReply {
+    /// Comment containing the optional parent ID.
+    comment: ReplyParent,
+}
+
+/// Parent link on an inline reply.
+#[derive(Deserialize)]
+struct ReplyParent {
+    /// GitHub comment ID of the thread parent.
+    in_reply_to_id: Option<u64>,
+}
+
+/// Clone GitHub webhook dependencies only when authentication is configured.
+fn configured_github(state: &AppState) -> Option<GitHubDeps> {
+    state
+        .github
+        .clone()
+        .filter(|github| !github.webhook_secret.is_empty())
 }
 
 /// `POST /webhooks/github`.
@@ -50,7 +76,7 @@ struct MentionEvent<'event> {
 ///    their GitHub checks allow it.
 #[inline]
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(github) = state.github.clone() else {
+    let Some(github) = configured_github(&state) else {
         return reject(StatusCode::NOT_FOUND, "github webhooks not configured");
     };
 
@@ -86,32 +112,42 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .unwrap_or("");
     state.metrics.record_event(event);
 
-    if is_duplicate(&state, &headers).await {
+    if !matches!(
+        event,
+        "pull_request" | "issue_comment" | "pull_request_review_comment"
+    ) && is_duplicate(&state, &headers).await
+    {
         return (StatusCode::OK, "duplicate").into_response();
     }
 
     match event {
         "ping" => (StatusCode::OK, "pong").into_response(),
-        "pull_request" => handle_pull_request(&state, github, &body).await,
+        "pull_request" => handle_pull_request(&state, github, &body, &headers).await,
         "issue_comment" => {
             let evt: IssueCommentEvent = match serde_json::from_slice(&body) {
                 Ok(evt) => evt,
                 Err(error) => return payload_failure(&state, &error),
             };
             if !evt.is_pull_request_comment() {
-                return accepted();
+                return if is_duplicate(&state, &headers).await {
+                    (StatusCode::OK, "duplicate").into_response()
+                } else {
+                    accepted()
+                };
             }
-            handle_mention(
+            handle_comment(
                 &state,
                 &github,
-                MentionEvent {
+                CommentEvent {
                     action: &evt.action,
                     body: evt.comment.body(),
                     sender: &evt.sender,
                     repository: &evt.repository,
                     installation: evt.installation,
                     pr_number: evt.issue.number,
+                    follow_up: true,
                 },
+                &headers,
             )
             .await
         }
@@ -120,17 +156,20 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 Ok(evt) => evt,
                 Err(error) => return payload_failure(&state, &error),
             };
-            handle_mention(
+            handle_comment(
                 &state,
                 &github,
-                MentionEvent {
+                CommentEvent {
                     action: &evt.action,
                     body: evt.comment.body(),
                     sender: &evt.sender,
                     repository: &evt.repository,
                     installation: evt.installation,
                     pr_number: evt.pull_request.number,
+                    follow_up: serde_json::from_slice::<ReviewCommentReply>(&body)
+                        .is_ok_and(|reply| reply.comment.in_reply_to_id.is_some()),
                 },
+                &headers,
             )
             .await
         }
@@ -176,37 +215,99 @@ fn pr_payload_fits_limit(body: &[u8]) -> bool {
 }
 
 /// Parse the signed PR delivery and schedule its readiness watch.
-async fn handle_pull_request(state: &AppState, github: GitHubDeps, body: &[u8]) -> Response {
+async fn handle_pull_request(
+    state: &AppState,
+    github: GitHubDeps,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Response {
+    let duplicate = || is_duplicate(state, headers);
     if !pr_payload_fits_limit(body) {
-        return reject(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "pull request payload too large",
-        );
+        return if duplicate().await {
+            (StatusCode::OK, "duplicate").into_response()
+        } else {
+            reject(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "pull request payload too large",
+            )
+        };
     }
     // The signed delivery is bounded above. The DTO has a fixed shape and
     // ignores additional GitHub fields without allocating a JSON value tree.
-    let evt: PullRequestEvent = match serde_json::from_slice(body) {
+    let parsed = serde_json::from_slice::<PullRequestEvent>(body);
+    let retry_on_full = parsed
+        .as_ref()
+        .is_ok_and(super::github_review::PullRequestEvent::is_edit);
+    if !retry_on_full && duplicate().await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    let evt = match parsed {
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
-    schedule(state, github, evt).await;
-    accepted()
+    let result = schedule(state, github, evt, async {
+        retry_on_full && duplicate().await
+    })
+    .await;
+    candidate_response(result, retry_on_full)
 }
 
-/// Filters comment events and hands recognized mentions off to the chat handler.
-async fn handle_mention(state: &AppState, github: &GitHubDeps, evt: MentionEvent<'_>) -> Response {
-    // Edited and deleted comments must not re-fire commands.
-    if evt.action != "created" {
-        return accepted();
+/// Whether a chat command can resolve to a re-review.
+fn may_request_re_review(command: &ChatCommand) -> bool {
+    matches!(
+        *command,
+        ChatCommand::ReReview | ChatCommand::Freeform(_) | ChatCommand::ReviewCorrection(_)
+    )
+}
+
+/// Schedules automatic follow-ups unless chat owns the re-review.
+async fn handle_comment(
+    state: &AppState,
+    github: &GitHubDeps,
+    evt: CommentEvent<'_>,
+    headers: &HeaderMap,
+) -> Response {
+    // Edits, deletions and bot accounts (including this app) must not re-fire commands.
+    let human_creation = evt.action == "created"
+        && !evt.sender.is_bot()
+        && !evt.sender.login.eq_ignore_ascii_case(&github.bot_login);
+    let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
+    // Top-level inline comments keep their chat surface. Only an actual
+    // re-review route can use the extra capacity reserved here for them.
+    let may_re_review = github.chat.is_some() && parsed.as_ref().is_some_and(may_request_re_review);
+    let reservation = match (
+        human_creation,
+        evt.follow_up || may_re_review,
+        evt.installation,
+    ) {
+        (true, true, Some(installation)) => {
+            // A failed reservation must leave the delivery ID available to a retry.
+            let Some(permit) = github.review_candidates.reserve_comment() else {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "follow-up head lookup queue is full",
+                );
+            };
+            Some((installation, permit))
+        }
+        _ => None,
+    };
+    if is_duplicate(state, headers).await {
+        return (StatusCode::OK, "duplicate").into_response();
     }
-    // Never act on bot accounts (including this app) to avoid reply loops.
-    if evt.sender.is_bot() || evt.sender.login.eq_ignore_ascii_case(&github.bot_login) {
+    let follow_up = reservation.map(|(installation, permit)| {
+        let app = state.clone();
+        let deps = github.clone();
+        let repository = evt.repository.clone();
+        let number = evt.pr_number;
+        move || schedule_comment(&app, deps, &repository, number, installation, permit)
+    });
+    let Some(command) = parsed.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         return accepted();
-    }
-    let command = parse_chat_command(evt.body, &github.bot_name);
-    if matches!(command, ChatCommand::NotMentioned) {
-        return accepted();
-    }
+    };
     state.metrics.record_chat_command();
 
     let owner = evt.repository.owner.login.clone();
@@ -219,6 +320,9 @@ async fn handle_mention(state: &AppState, github: &GitHubDeps, evt: MentionEvent
     }
 
     let Some(chat) = github.chat.clone() else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         state.metrics.record_chat_unconfigured();
         tracing::warn!(
             repo = %evt.repository.full_name,
@@ -228,6 +332,7 @@ async fn handle_mention(state: &AppState, github: &GitHubDeps, evt: MentionEvent
         return accepted();
     };
 
+    let ordinary_follow_up = evt.follow_up;
     let issue_number = evt.pr_number;
     let commenter_login = evt.sender.login.clone();
     let host = Arc::clone(&github.host);
@@ -248,7 +353,13 @@ async fn handle_mention(state: &AppState, github: &GitHubDeps, evt: MentionEvent
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
-        if let Err(error) = handler.handle(ctx, command).await {
+        let route = handler.resolve_route(&ctx, &command).await;
+        if let Some(schedule) = follow_up.filter(|_| {
+            route.needs_automatic_admission() || (ordinary_follow_up && !route.is_re_review())
+        }) {
+            schedule();
+        }
+        if let Err(error) = handler.handle_resolved(ctx, command, &route).await {
             tracing::error!(
                 %owner, %repo, pr = issue_number, %error,
                 "github chat handler failed"
@@ -281,9 +392,14 @@ fn reject(status: StatusCode, msg: &str) -> Response {
     reason = "Invalid fixtures or failed test requests should fail the test immediately"
 )]
 mod tests {
+    use super::DELIVERY_HEADER;
+    use crate::dedup::RecentDeliveries;
     use crate::{build_router, AppState, GitHubDeps};
     use alloc::sync::Arc;
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
+    use ar_llm::testing::ScriptedProvider;
+    use ar_orchestrator::dispatcher::ReviewPreparation;
+    use ar_orchestrator::review_history::PrKey;
     use ar_orchestrator::{JobDispatcher, NoOpDispatcher, ReviewJob};
     use async_trait::async_trait;
     use axum::body::Body;
@@ -291,6 +407,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::time::Duration;
     use std::sync::Mutex;
+    use tokio::sync::Notify;
     use tokio::time::{advance, pause, resume, sleep, timeout};
     use tower::ServiceExt as _;
     use wiremock::matchers::{header, method, path, query_param};
@@ -321,6 +438,28 @@ mod tests {
     impl JobDispatcher for RecordingDispatcher {
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
+        }
+    }
+
+    #[derive(Default)]
+    struct QueuedDispatcher {
+        queued: Notify,
+        seen: Mutex<Vec<ReviewJob>>,
+        slot: Notify,
+    }
+
+    #[async_trait]
+    impl JobDispatcher for QueuedDispatcher {
+        async fn dispatch(&self, job: ReviewJob) {
+            self.seen.lock().unwrap().push(job);
+        }
+
+        async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
+            self.queued.notify_one();
+            self.slot.notified().await;
+            if let Some(review) = prepare.await {
+                self.dispatch(review.job).await;
+            }
         }
     }
 
@@ -519,12 +658,17 @@ mod tests {
 
     #[tokio::test]
     async fn github_pr_webhook_reports_wait_timeout_without_dispatch() {
-        github_wait_timeout_case(false).await;
+        github_wait_timeout_case(false, false).await;
     }
 
     #[tokio::test]
     async fn github_pr_webhook_timeout_preserves_a_newer_review_status() {
-        github_wait_timeout_case(true).await;
+        github_wait_timeout_case(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn github_pr_webhook_unreadable_check_prevents_dispatch() {
+        github_wait_timeout_case(false, true).await;
     }
 
     #[tokio::test]
@@ -591,7 +735,71 @@ mod tests {
         assert_eq!(history, ["pending", "error", "pending"]);
     }
 
-    async fn github_wait_timeout_case(with_manual_review: bool) {
+    #[tokio::test]
+    async fn github_pr_webhook_unknown_conclusion_does_not_complete_gate() {
+        github_check_gate_case("Test", "unknown_conclusion").await;
+    }
+
+    #[tokio::test]
+    async fn github_pr_webhook_wrong_case_does_not_complete_gate() {
+        github_check_gate_case("test", "success").await;
+    }
+
+    async fn github_check_gate_case(name: &'static str, conclusion: &'static str) {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_policy(
+            &github,
+            "automatic_review:\n  required_checks:\n    Test: complete\n",
+        )
+        .await;
+        mount_pull_request(&github, "deadbeef").await;
+        mount_review_status(&github, &Arc::new(AtomicUsize::new(0))).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let check_reads = Arc::clone(&reads);
+        let one_check: usize = 1;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/commits/deadbeef/check-runs"))
+            .respond_with(move |_: &MockRequest| {
+                check_reads.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": one_check, "check_runs": [
+                        {"name": name, "status": "completed", "conclusion": conclusion}
+                    ]
+                }))
+            })
+            .mount(&github)
+            .await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps.clone()),
+        );
+        let response = app
+            .oneshot(opened_pr_request(&deps.webhook_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        // A successful admission uses two reads. Require another read without
+        // ever changing the fixture, or observe a premature dispatch.
+        timeout(Duration::from_secs(2), async {
+            while dispatcher.jobs().is_empty() && reads.load(Ordering::SeqCst) < 3 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            dispatcher.jobs().is_empty(),
+            "{name}/{conclusion} must not satisfy the complete gate"
+        );
+        assert!(reads.load(Ordering::SeqCst) >= 3);
+    }
+
+    async fn github_wait_timeout_case(with_manual_review: bool, unreadable: bool) {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
         mount_required_ci(&github).await;
@@ -605,6 +813,9 @@ mod tests {
             .and(path("/repos/o/r/commits/deadbeef/check-runs"))
             .respond_with(move |_: &MockRequest| {
                 reads.fetch_add(1, Ordering::SeqCst);
+                if unreadable {
+                    return ResponseTemplate::new(502);
+                }
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "total_count": one_check, "check_runs": [{"name": "Test", "status": "in_progress"}]
                 }))
@@ -707,6 +918,229 @@ mod tests {
         github_request("pull_request", &payload, Some(&signature))
     }
 
+    #[expect(clippy::indexing_slicing, reason = "Fixture fields are known")]
+    fn followup_request(secret: &str, kind: &str, delivery: &str) -> Request<Body> {
+        let parent: u64 = 123;
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&issue_comment_payload("Please check this", "alice", "User"))
+                .unwrap();
+        match kind {
+            "mention" | "mention-reply" => {
+                payload["comment"]["body"] = "@auto-review help".into();
+            }
+            "re-review" | "re-review-reply" | "re-review-root" => {
+                payload["comment"]["body"] = "@auto-review re-review".into();
+            }
+            "classified" | "classified-reply" => {
+                payload["comment"]["body"] = "@auto-review take another look".into();
+            }
+            "question" => {
+                payload["comment"]["body"] = "@auto-review what changed?".into();
+            }
+            _ => {}
+        }
+        let event = match kind {
+            "title" | "body" | "base" | "bot-edit" => {
+                payload["action"] = "edited".into();
+                payload["number"] = PR_NUMBER.into();
+                payload["pull_request"] = serde_json::json!({"head": {"sha": "deadbeef"}});
+                let field = if kind == "bot-edit" { "body" } else { kind };
+                payload["changes"] = serde_json::json!({field: {"from": null}});
+                if kind == "bot-edit" {
+                    payload["sender"]["type"] = "Bot".into();
+                }
+                "pull_request"
+            }
+            "reply" | "mention-reply" | "re-review-reply" | "classified-reply" | "root"
+            | "re-review-root" => {
+                payload["pull_request"] = serde_json::json!({"number": PR_NUMBER});
+                if !kind.ends_with("root") {
+                    payload["comment"]["in_reply_to_id"] = parent.into();
+                }
+                "pull_request_review_comment"
+            }
+            _ => {
+                match kind {
+                    "bot-comment" => payload["sender"]["type"] = "Bot".into(),
+                    "edited-comment" => payload["action"] = "edited".into(),
+                    "issue" => payload["issue"]["pull_request"] = serde_json::Value::Null,
+                    _ => {}
+                }
+                "issue_comment"
+            }
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        let mut request = github_request(event, &body, Some(&sign(secret, &body)));
+        request
+            .headers_mut()
+            .insert(DELIVERY_HEADER, delivery.parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn signed_github_followups_force_live_same_head_reviews() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        )
+        .with_bot_identity("auto-review[bot]", "auto-review");
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(16)))
+                .with_github(deps.clone()),
+        );
+        for (index, kind) in [
+            "title",
+            "body",
+            "comment",
+            "reply",
+            "mention",
+            "mention-reply",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+                let request = followup_request(&deps.webhook_secret, kind, kind);
+                assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+                assert!(
+                    timeout(Duration::from_secs(2), async {
+                        while dispatcher.jobs().len() <= index {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .is_ok(),
+                    "{kind} should dispatch a follow-up"
+                );
+                wait_for_watch_exit(&deps).await;
+                let jobs = dispatcher.jobs();
+                assert_eq!(jobs.len(), index + 1);
+                let job = jobs.last().unwrap();
+                assert!(job.force, "{kind} must bypass same-head suppression");
+                assert_eq!(job.head_sha, "deadbeef");
+                assert_eq!(job.base_sha.as_deref(), Some("cafef00d"));
+            }
+        }
+        for kind in [
+            "base",
+            "bot-edit",
+            "bot-comment",
+            "edited-comment",
+            "issue",
+            "root",
+        ] {
+            let request = followup_request(&deps.webhook_secret, kind, kind);
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+        }
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(dispatcher.jobs().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn github_pr_edit_can_be_redelivered_after_candidate_saturation() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        let post = || {
+            app.clone()
+                .oneshot(followup_request(&deps.webhook_secret, "body", "retry-full"))
+        };
+        deps.review_candidates.set_candidate_queue_full(true).await;
+        assert_eq!(
+            post().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        deps.review_candidates.set_candidate_queue_full(false).await;
+        assert_eq!(post().await.unwrap().status(), StatusCode::ACCEPTED);
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(post().await.unwrap().status(), StatusCode::OK);
+        wait_for_watch_exit(&deps).await;
+        let jobs = dispatcher.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs.first().unwrap().force);
+    }
+
+    #[tokio::test]
+    async fn github_comment_can_be_redelivered_after_lookup_saturation() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        let full = deps.review_candidates.fill_lookup_pool().unwrap();
+        let request = followup_request(&deps.webhook_secret, "mention-reply", "retry-full");
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(full);
+        let retry = followup_request(&deps.webhook_secret, "mention-reply", "retry-full");
+        assert_eq!(
+            app.oneshot(retry).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(dispatcher.jobs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_comment_survives_transient_head_lookup() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/42"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&github)
+            .await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let request = followup_request(&deps.webhook_secret, "comment", "retry-head");
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        wait_for_watch_exit(&deps).await;
+        let jobs = dispatcher.jobs();
+        assert_eq!(jobs.len(), 1, "accepted comment must survive a 503 lookup");
+        assert!(jobs.first().unwrap().force);
+    }
+
     #[tokio::test]
     async fn github_pr_webhook_dispatches_by_default_without_reading_ci() {
         let github = MockServer::start().await;
@@ -725,12 +1159,21 @@ mod tests {
             &github.uri(),
             Arc::<RecordingDispatcher>::clone(&dispatcher),
         );
-        let delivery = opened_pr_request(&deps.webhook_secret);
-        let app = build_router(AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps));
-        assert_eq!(
-            app.oneshot(delivery).await.unwrap().status(),
-            StatusCode::ACCEPTED
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
         );
+        for expected in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let mut delivery = opened_pr_request(&deps.webhook_secret);
+            delivery
+                .headers_mut()
+                .insert(DELIVERY_HEADER, "same-delivery".parse().unwrap());
+            assert_eq!(
+                app.clone().oneshot(delivery).await.unwrap().status(),
+                expected
+            );
+        }
         assert!(
             timeout(Duration::from_secs(2), async {
                 while dispatcher.jobs().is_empty() {
@@ -741,6 +1184,8 @@ mod tests {
             .is_ok(),
             "default automatic review should not wait for CI"
         );
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(dispatcher.jobs().len(), 1);
         let requests = github.received_requests().await.unwrap();
         assert!(!requests
             .iter()
@@ -749,21 +1194,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn github_pr_webhook_does_not_dispatch_under_changed_queued_policy() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = Arc::new(QueuedDispatcher::default());
+        let deps = github_deps(&github.uri(), Arc::<QueuedDispatcher>::clone(&dispatcher));
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps.clone()),
+        );
+        assert_eq!(
+            app.oneshot(opened_pr_request(&deps.webhook_secret))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        timeout(Duration::from_secs(2), dispatcher.queued.notified())
+            .await
+            .unwrap();
+        mount_policy(
+            &github,
+            "automatic_review:\n  required_checks:\n    Test: pass\n",
+        )
+        .await;
+        dispatcher.slot.notify_one();
+        wait_for_watch_exit(&deps).await;
+        assert!(
+            dispatcher.seen.lock().unwrap().is_empty(),
+            "queued work must not ignore a newly required check"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_pr_webhook_rejects_stale_head_before_reading_ci() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "aaaa").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let delivery = opened_pr_request(&deps.webhook_secret);
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps.clone()),
+        );
+        assert_eq!(
+            app.oneshot(delivery).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        wait_for_watch_exit(&deps).await;
+        assert!(dispatcher.jobs().is_empty());
+        assert!(github
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| {
+                !request.url.path().contains("/commits/")
+                    && !request.url.path().contains("/statuses/")
+            }));
+    }
+
+    #[tokio::test]
     async fn github_pr_webhook_skips_draft_by_default() {
-        github_draft_case(false).await;
+        github_draft_case(None).await;
     }
 
     #[tokio::test]
     async fn github_pr_webhook_can_opt_in_to_draft_reviews() {
-        github_draft_case(true).await;
+        github_draft_case(Some("github_automatic_review:\n  allow_drafts: true\n")).await;
     }
 
-    async fn github_draft_case(allow_drafts: bool) {
+    #[tokio::test]
+    async fn github_pr_webhook_honors_shared_policy_on_base_branch() {
+        github_draft_case(Some("automatic_review:\n  allow_drafts: true\n")).await;
+    }
+
+    async fn github_draft_case(policy: Option<&str>) {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
         mount_pr(&github, "deadbeef", true).await;
-        if allow_drafts {
-            mount_policy(&github, "github_automatic_review:\n  allow_drafts: true\n").await;
+        if let Some(yaml) = policy {
+            mount_policy(&github, yaml).await;
         }
         let dispatcher = RecordingDispatcher::new();
         let deps = github_deps(
@@ -779,7 +1293,7 @@ mod tests {
             StatusCode::ACCEPTED
         );
         wait_for_watch_exit(&deps).await;
-        assert_eq!(!dispatcher.jobs().is_empty(), allow_drafts);
+        assert_eq!(!dispatcher.jobs().is_empty(), policy.is_some());
     }
 
     #[tokio::test]
@@ -847,7 +1361,11 @@ mod tests {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
         if with_merge_checks {
-            mount_policy(&github, "github_automatic_review:\n  required_checks:\n    Test: pass\n    Coverage: complete\n").await;
+            mount_policy(
+                &github,
+                "automatic_review:\n  required_checks:\n    Test: pass\n    Coverage: complete\n",
+            )
+            .await;
         } else {
             mount_required_ci(&github).await;
         }
@@ -949,7 +1467,12 @@ mod tests {
         let app = build_router(
             AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(deps),
         );
-        let resp = app.oneshot(opened_pr_request(&secret)).await.unwrap();
+        let request = if with_merge_checks {
+            followup_request(&secret, "reply", "gated-reply")
+        } else {
+            opened_pr_request(&secret)
+        };
+        let resp = app.oneshot(request).await.unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert!(
             timeout(Duration::from_secs(2), async {
@@ -966,6 +1489,7 @@ mod tests {
         let jobs = dispatcher.jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs.first().unwrap().head_sha, "deadbeef");
+        assert_eq!(jobs.first().unwrap().force, with_merge_checks);
         assert_eq!(
             check_round.load(Ordering::SeqCst),
             if with_merge_checks { 2 } else { 0 }
@@ -1070,6 +1594,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn github_webhook_is_not_found_with_an_empty_secret() {
+        let mut github = github_deps("http://127.0.0.1:9", Arc::new(NoOpDispatcher));
+        github.webhook_secret = Arc::new(String::new());
+        let app = build_router(
+            AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(github),
+        );
+        let response = app
+            .oneshot(github_request("ping", br#"{"zen":"hi"}"#, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn github_webhook_is_not_found_when_github_is_not_configured() {
         let app = build_router(AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)));
         let body = br#"{"zen":"hi"}"#;
@@ -1155,47 +1693,187 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_webhook_handles_pr_comment_command_with_webhook_installation() {
+    async fn github_webhook_admits_followup_and_chat_from_one_delivery() {
+        assert_chat_comment_jobs("mention", &[], "auto_review chat commands").await;
+        assert_chat_comment_jobs(
+            "question",
+            &[r#"{"intent":"question"}"#, "The title changed."],
+            "The title changed.",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn signed_github_re_review_dispatches_exactly_one_job() {
+        for kind in ["re-review", "re-review-reply"] {
+            assert_chat_comment_jobs(kind, &[], "Queued a forced review").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_github_classified_re_review_dispatches_exactly_one_job() {
+        for kind in ["classified", "classified-reply"] {
+            assert_chat_comment_jobs(
+                kind,
+                &[r#"{"intent":"re_review"}"#],
+                "Queued a forced review",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_github_draft_re_reviews_obey_trusted_admission() {
+        for (kind, script) in [
+            ("re-review-root", [].as_slice()),
+            ("re-review", [].as_slice()),
+            ("classified-reply", [r#"{"intent":"re_review"}"#].as_slice()),
+        ] {
+            for allow in [true, false] {
+                assert_chat_comment_jobs_with_draft(kind, script, "review", Some(allow)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_github_re_review_honors_initial_route() {
+        for kind in ["draft-to-ready", "ready-to-draft", "unavailable-to-ready"] {
+            assert_chat_comment_jobs(kind, &[], "review").await;
+        }
+    }
+
+    async fn assert_chat_comment_jobs(kind: &str, script: &[&str], reply: &str) {
+        assert_chat_comment_jobs_with_draft(kind, script, reply, None).await;
+    }
+
+    async fn mount_chat_comment_pr(github: &MockServer, kind: &str, draft_allowed: Option<bool>) {
+        let first = match kind {
+            "draft-to-ready" => Some(pr_response("deadbeef", true)),
+            "ready-to-draft" => Some(pr_response("deadbeef", false)),
+            "unavailable-to-ready" => Some(ResponseTemplate::new(503)),
+            _ => None,
+        };
+        if let Some(response) = first {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/42"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(github)
+                .await;
+        }
+        mount_pr(
+            github,
+            "deadbeef",
+            draft_allowed.is_some() || kind == "ready-to-draft",
+        )
+        .await;
+        if let Some(allow) = draft_allowed {
+            mount_policy(
+                github,
+                &format!("automatic_review:\n  allow_drafts: {allow}\n"),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/contents/.auto_review.yaml"))
+                .and(query_param("ref", "topic"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("automatic_review:\n  allow_drafts: true\n"),
+                )
+                .expect(0)
+                .mount(github)
+                .await;
+        }
+    }
+
+    async fn assert_chat_comment_jobs_with_draft(
+        kind: &str,
+        script: &[&str],
+        reply: &str,
+        draft_allowed: Option<bool>,
+    ) {
         let github = MockServer::start().await;
         // No /repos/o/r/installation mock: the webhook's installation id
         // must be used directly.
-        mount_installation_token(&github, 42).await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_chat_comment_pr(&github, kind, draft_allowed).await;
         Mock::given(method("POST"))
             .and(path("/repos/o/r/issues/42/comments"))
             .and(header("authorization", "Bearer ghs_installation"))
             .respond_with(
                 ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": COMMENT_ID})),
             )
+            .expect(1)
             .mount(&github)
             .await;
-        let deps =
-            github_deps(&github.uri(), Arc::new(NoOpDispatcher)).with_chat(crate::GitHubChatDeps {
-                llm: Arc::new(ar_llm::Router::new()),
-                learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
-            });
-        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(deps);
+        let dispatcher = RecordingDispatcher::new();
+        let provider = Arc::new(ScriptedProvider::new(script.to_vec()));
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        )
+        .with_chat(crate::GitHubChatDeps {
+            llm: Arc::new(ar_llm::Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )),
+            learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+        });
+        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
+            .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+            .with_github(deps.clone());
         let metrics = Arc::clone(&state.metrics);
         let app = build_router(state);
-        let body = issue_comment_payload("@auto-review help", "alice", "User");
-
-        let resp = app
-            .oneshot(github_request(
-                "issue_comment",
-                &body,
-                Some(&sign("github-secret", &body)),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let event = if kind.contains("-to-") {
+                "re-review"
+            } else {
+                kind
+            };
+            let request = followup_request(&deps.webhook_secret, event, "chat-comment");
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        let posted = wait_for_request(&github, "/repos/o/r/issues/42/comments").await;
+        assert!(posted, "expected a PR conversation comment");
+        wait_for_watch_exit(&deps).await;
+        let expected_jobs = usize::from(draft_allowed != Some(false));
+        let jobs = dispatcher.jobs();
+        assert_eq!(
+            jobs.len(),
+            expected_jobs,
+            "{kind}, draft admission: {draft_allowed:?}"
+        );
+        assert!(jobs
+            .iter()
+            .all(|job| job.force && job.head_sha == "deadbeef"));
+        if kind.contains("-to-") {
+            // Automatic admission captures the base SHA; only direct chat
+            // can submit a job without it.
+            let job = jobs.first().unwrap();
+            assert_eq!(job.base_sha.is_none(), kind == "ready-to-draft", "{kind}");
+        }
+        assert_eq!(provider.call_count(), script.len());
+        assert!(
+            github
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(
+                    |request| request.url.path() == "/repos/o/r/issues/42/comments"
+                        && request
+                            .body_json::<serde_json::Value>()
+                            .unwrap()
+                            .get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|body| body.contains(reply))
+                ),
+            "expected reply containing {reply:?}"
+        );
         assert!(metrics
             .render()
             .contains("auto_review_chat_commands_received_total 1\n"));
-        let posted = wait_for_request(&github, "/repos/o/r/issues/42/comments").await;
-        assert!(
-            posted,
-            "help reply should be posted as a PR conversation comment"
-        );
     }
 
     #[tokio::test]
