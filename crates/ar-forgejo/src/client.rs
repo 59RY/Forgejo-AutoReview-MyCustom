@@ -1,3 +1,8 @@
+#[path = "ci.rs"]
+pub(crate) mod ci;
+#[path = "review_threads.rs"]
+mod review_threads;
+
 use crate::capabilities::capabilities_for_version;
 use crate::types::{
     ChangedFile, CommitStatus, CreateReviewRequest, CreateWebhookRequest, CreatedWebhook,
@@ -7,13 +12,15 @@ use crate::{cap_for_error, host_error, probe};
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::time::Duration;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use tokio::sync::OnceCell;
-use url::Url;
+use url::{form_urlencoded, Url};
 
 #[expect(
     clippy::useless_attribute,
@@ -47,6 +54,8 @@ const PAGINATION_PAGE_SIZE: usize = 50;
 /// to the bot user.
 #[derive(Debug, Clone)]
 pub struct Client {
+    /// Authenticated token account, independent of the mention login.
+    authenticated_user: Arc<OnceCell<AuthenticatedUser>>,
     /// Normalised server base URL, always ending in `/`.
     base: Url,
     /// The bot's own login, resolved once (or seeded) and shared by
@@ -56,6 +65,12 @@ pub struct Client {
     capabilities: Arc<OnceCell<ar_forge::HostCapabilities>>,
     /// HTTP client carrying the token auth and JSON default headers.
     http: reqwest::Client,
+    /// Actual token account, independent of a configured review bot login.
+    pat_login: Arc<OnceCell<String>>,
+    /// Successful version probe, shared by every clone.
+    server_version: Arc<OnceCell<String>>,
+    /// Serialize guarded watch writes with worker writes for a commit.
+    status_writes: Arc<ci::StatusWriters>,
     /// The bot's API token, also embedded in clone URLs.
     token: String,
 }
@@ -77,6 +92,15 @@ pub enum Error {
     Timeout(Duration),
     #[error("URL build error: {0}")]
     UrlBuild(#[from] url::ParseError),
+}
+
+/// Token account returned by `GET /user`.
+#[derive(Debug, Deserialize)]
+struct AuthenticatedUser {
+    /// Numeric identity required for review thread ownership.
+    id: Option<u64>,
+    /// Login used when the caller needs a mention name.
+    login: Option<String>,
 }
 
 /// Forgejo's wire shape for the list-webhooks endpoint. Internal
@@ -107,7 +131,27 @@ struct WebhookListItem {
     reason = "ar-cli (commands) and ar-gateway call these inherent methods on Client by the same \
               names the ReviewHost impl below delegates to; renaming either side breaks callers"
 )]
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "CI polling and wait-status operations live with their wire types in ci.rs"
+)]
 impl Client {
+    /// Fetch the token account, retrying request failures on the next call.
+    async fn authenticated_user(&self) -> Result<&AuthenticatedUser, Error> {
+        self.authenticated_user
+            .get_or_try_init(|| async { probe(json_get(&self.http, self.url("user")?)).await })
+            .await
+    }
+
+    /// Probe the server version once, retrying on transport, HTTP, or timeout errors.
+    async fn cached_server_version(&self) -> Result<&str, Error> {
+        let version = self
+            .server_version
+            .get_or_try_init(|| probe(self.get_server_version()))
+            .await?;
+        Ok(version.as_str())
+    }
+
     /// Build an authenticated `git clone` URL for `owner/repo`, keeping a
     /// subpath deploy's base path and carrying the token as the password.
     ///
@@ -236,13 +280,14 @@ impl Client {
     /// non-success status, or the response does not decode.
     #[inline]
     pub async fn get_authenticated_user_login(&self) -> Result<String, Error> {
-        #[derive(serde::Deserialize)]
-        struct UserResponse {
-            login: String,
-        }
-        let url = self.url("user")?;
-        let resp: UserResponse = json_get(&self.http, url).await?;
-        Ok(resp.login)
+        self.authenticated_user()
+            .await?
+            .login
+            .clone()
+            .ok_or_else(|| Error::Api {
+                status: 200,
+                body: "authenticated Forgejo user has no login".to_owned(),
+            })
     }
 
     /// Fetch the unified diff between two commit SHAs (or branches).
@@ -664,7 +709,11 @@ impl Client {
             base,
             token: token.to_owned(),
             capabilities: Arc::new(OnceCell::new()),
+            authenticated_user: Arc::new(OnceCell::new()),
             bot_login: Arc::new(OnceCell::new()),
+            pat_login: Arc::new(OnceCell::new()),
+            server_version: Arc::new(OnceCell::new()),
+            status_writes: Arc::new(ci::StatusWriters::default()),
         })
     }
 
@@ -683,6 +732,20 @@ impl Client {
         status: &CommitStatus,
     ) -> Result<(), Error> {
         let url = self.url(&format!("repos/{owner}/{repo}/statuses/{sha}"))?;
+        ci::bounded(ci::STATUS_TIMEOUT, async {
+            let _guard = self.status_writes.lock(owner, repo, sha).await;
+            self.post_commit_status_unlocked(url, status).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Send a status while the caller holds the commit's writer lock.
+    async fn post_commit_status_unlocked(
+        &self,
+        url: Url,
+        status: &CommitStatus,
+    ) -> Result<reqwest::Response, Error> {
         let resp = self.http.post(url).json(status).send().await?;
         let response_status = resp.status();
         if !response_status.is_success() {
@@ -692,7 +755,7 @@ impl Client {
                 body: cap_for_error(&body),
             });
         }
-        Ok(())
+        Ok(resp)
     }
 
     /// Post a top-level comment on an issue or pull request. Used by
@@ -724,6 +787,117 @@ impl Client {
         ))?;
         let resp: Resp = json_post(&self.http, url, &Req { body }).await?;
         Ok(resp.id)
+    }
+
+    /// Resolve the configured server-side pagination clamp.
+    async fn review_inventory_page_limit(&self) -> Result<usize, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct ApiSettings {
+            max_response_items: usize,
+        }
+        let url = self
+            .url("settings/api")
+            .map_err(|error| host_error(&error))?;
+        let settings: ApiSettings = json_get(&self.http, url)
+            .await
+            .map_err(|error| host_error(&error))?;
+        if settings.max_response_items == 0 {
+            return Err(ar_forge::HostError::new("invalid Forgejo API page size"));
+        }
+        Ok(settings.max_response_items.min(PAGINATION_PAGE_SIZE))
+    }
+
+    /// Read the complete review inventory for submission reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a page is unreadable or the inventory exceeds the
+    /// pagination budget.
+    #[inline]
+    pub async fn review_submission_inventory(
+        &self,
+        owner: &str,
+        repo: &str,
+        n: u64,
+    ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
+        let mut all = Vec::new();
+        let mut effective_limit = None;
+        let mut expected_total = None;
+        let mut last_page = None;
+        let mut ids = HashSet::new();
+        let incomplete = || ar_forge::HostError::new("incomplete Forgejo review inventory");
+        for page in 1..=PAGINATION_MAX_PAGES {
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{n}/reviews?page={page}&limit={PAGINATION_PAGE_SIZE}"
+                ))
+                .map_err(|error| host_error(&error))?;
+            let response = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| host_error(&error.into()))?;
+            let total = response
+                .headers()
+                .get("x-total-count")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let links = review_inventory_links(response.headers(), page).ok_or_else(incomplete)?;
+            if let Some(last) = links.last {
+                if last_page.is_some_and(|prior| prior != last) {
+                    return Err(incomplete());
+                }
+                last_page = Some(last);
+            }
+            if let Some(count) = total {
+                if expected_total.is_some_and(|prior| prior != count) {
+                    return Err(incomplete());
+                }
+                expected_total = Some(count);
+            }
+            let chunk: Vec<PullReviewSummary> = decode_json_response(response)
+                .await
+                .map_err(|error| host_error(&error))?;
+            let visible = chunk.len();
+            if visible > PAGINATION_PAGE_SIZE || chunk.iter().any(|row| !ids.insert(row.id)) {
+                return Err(incomplete());
+            }
+            all.extend(chunk);
+            if expected_total.is_some_and(|count| all.len() > count) {
+                return Err(incomplete());
+            }
+            if let Some(last) = last_page {
+                if page == last {
+                    return Ok(all);
+                }
+                continue;
+            }
+            let count = total.ok_or_else(incomplete)?;
+            if all.len() == count {
+                return Ok(all);
+            }
+            // Older Forgejo filters pending reviews *after* pagination and
+            // counts the unfiltered rows. A short (even empty) page does not
+            // reveal the page width. Ask the same server for its API clamp.
+            let limit = if visible == PAGINATION_PAGE_SIZE {
+                *effective_limit.get_or_insert(PAGINATION_PAGE_SIZE)
+            } else if let Some(limit) = effective_limit {
+                limit
+            } else {
+                let limit = self.review_inventory_page_limit().await?;
+                effective_limit = Some(limit);
+                limit
+            };
+            let last = u32::try_from(count.div_ceil(limit)).map_err(|_overflow| incomplete())?;
+            if visible > limit || last > PAGINATION_MAX_PAGES {
+                return Err(incomplete());
+            }
+            if page >= last {
+                return Ok(all);
+            }
+        }
+        Err(incomplete())
     }
 
     /// Edit a pull request's title and/or body. Only the provided fields are
@@ -813,10 +987,10 @@ impl ar_forge::ReviewHost for Client {
         let probed = self
             .capabilities
             .get_or_try_init(|| async {
-                let version = probe(self.get_server_version()).await?;
-                Ok::<_, Error>(capabilities_for_version(&version).unwrap_or_else(|| {
+                let version = self.cached_server_version().await?;
+                Ok::<_, Error>(capabilities_for_version(version).unwrap_or_else(|| {
                     tracing::warn!(
-                        version = %cap_for_error(&version),
+                        version = %cap_for_error(version),
                         "unparseable Forgejo version; treating the server as \
                          supporting no optional review features"
                     );
@@ -1022,6 +1196,27 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        thread: &ar_forge::OwnedReviewThread,
+    ) -> Result<(), ar_forge::HostError> {
+        review_threads::resolve(self, owner, repo, pr_number, thread).await
+    }
+
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        review_threads::inventory(self, owner, repo, pr_number).await
+    }
+
+    #[inline]
     async fn update_pull_request(
         &self,
         owner: &str,
@@ -1049,13 +1244,63 @@ impl From<WebhookListItem> for WebhookSummary {
     }
 }
 
+/// Validated pagination metadata. A missing last page requires count fallback.
+struct ReviewPageLinks {
+    /// Final page advertised by Forgejo, if present.
+    last: Option<u32>,
+}
+
+/// Validate Forgejo's numeric page links without following an advertised URL.
+fn review_inventory_links(headers: &HeaderMap, current: u32) -> Option<ReviewPageLinks> {
+    let mut last_link = None;
+    let mut next_link = None;
+    for header in headers.get_all(LINK) {
+        for link in header.to_str().ok()?.split(',') {
+            let (bracketed_target, rel) = link.trim().split_once('>')?;
+            let target = bracketed_target.strip_prefix('<')?;
+            let relation = match rel.trim() {
+                "; rel=\"last\"" => &mut last_link,
+                "; rel=\"next\"" => &mut next_link,
+                "; rel=\"first\"" | "; rel=\"prev\"" => continue,
+                _ => return None,
+            };
+            let (_, query) = target.split_once('?')?;
+            let page = form_urlencoded::parse(query.as_bytes())
+                .find(|pair| pair.0 == "page")?
+                .1
+                .parse::<u32>()
+                .ok()?;
+            if relation.replace(page).is_some() {
+                return None;
+            }
+        }
+    }
+    match (next_link, last_link) {
+        (Some(next), Some(last))
+            if Some(next) == current.checked_add(1)
+                && next <= last
+                && last <= PAGINATION_MAX_PAGES => {}
+        (None, Some(last)) if last == current => {}
+        (None, None) => {}
+        _ => return None,
+    }
+    Some(ReviewPageLinks { last: last_link })
+}
+
 /// GET `url` and decode the JSON body, mapping a non-success status to
 /// [`Error::Api`] with a capped body.
 async fn json_get<T>(http: &reqwest::Client, url: Url) -> Result<T, Error>
 where
     T: DeserializeOwned,
 {
-    let resp = http.get(url).send().await?;
+    decode_json_response(http.get(url).send().await?).await
+}
+
+/// Decode a JSON response and cap the body included in any reported error.
+async fn decode_json_response<T>(resp: reqwest::Response) -> Result<T, Error>
+where
+    T: DeserializeOwned,
+{
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {

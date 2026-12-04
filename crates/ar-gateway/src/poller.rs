@@ -62,10 +62,13 @@
 //! Bot's own comments are filtered out by login, so reading a comment
 //! the bot itself posted doesn't trigger an infinite reply loop.
 
+use crate::forgejo_review;
 use crate::metrics::Metrics;
+use crate::AppState;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use ar_chat::command::parse_chat_command;
+use ar_chat::handler::CommandRoute;
 use ar_chat::{ChatContext, ChatError, ChatHandler};
 use ar_forge::PrReviewComment;
 use ar_forgejo::Client as ForgejoClient;
@@ -76,7 +79,7 @@ use ar_orchestrator::JobDispatcher;
 use core::time::Duration;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::{interval, MissedTickBehavior};
 
 /// Default interval between polling runs. Operators can override
@@ -99,6 +102,22 @@ pub type SharedCommentCursors = Arc<Mutex<HashMap<PrKey, CommentCursor>>>;
 /// pair names both the side and the line.
 type ThreadAnchor<'comment> = (&'comment str, u64, u64);
 
+/// Chat ownership and follow-up routing for a Forgejo comment.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) enum ChatClaim {
+    /// This caller owns chat execution.
+    Owned(Arc<OnceCell<CommandRoute>>),
+    /// Another caller owns chat; its route may still need automatic capacity.
+    Pending(Arc<OnceCell<CommandRoute>>),
+    /// Another caller already selected a forced review.
+    SelectedReReview,
+    /// No chat action is recorded for this older comment.
+    Skipped,
+}
+
 /// Per-PR chat dedup state shared by the webhook path and the poller.
 ///
 /// `watermark` is a high-water mark: every comment id at or below it has
@@ -108,7 +127,7 @@ type ThreadAnchor<'comment> = (&'comment str, u64, u64);
 /// on a newer top-level comment cannot hide an older inline reply that the
 /// poller has not listed yet: the poller still sees the reply above the
 /// watermark, claims it, and only then moves the watermark past both.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "Preserve the derived Debug field order for the public cursor type"
@@ -118,6 +137,11 @@ pub struct CommentCursor {
     watermark: u64,
     /// IDs above the watermark that have already been claimed.
     claimed: BTreeSet<u64>,
+    /// Unfinished routes, shared even after the watermark advances.
+    pending_routes: BTreeMap<u64, Arc<OnceCell<CommandRoute>>>,
+    /// IDs selected for re-review, retained until this cursor is pruned or
+    /// the gateway restarts. Completed ordinary routes need no record.
+    selected_re_reviews: BTreeSet<u64>,
 }
 
 impl CommentCursor {
@@ -137,6 +161,8 @@ impl CommentCursor {
         Self {
             watermark,
             claimed: BTreeSet::new(),
+            pending_routes: BTreeMap::new(),
+            selected_re_reviews: BTreeSet::new(),
         }
     }
 
@@ -201,6 +227,8 @@ pub struct ChatPoller {
     /// Optional. When wired, the poller increments cycle / failure /
     /// dispatch counters that the gateway exposes on `/metrics`.
     metrics: Option<Arc<Metrics>>,
+    /// Signed webhook state, sharing its trusted automatic-admission capacity.
+    automatic_admission: Option<AppState>,
 }
 
 impl ChatPoller {
@@ -283,6 +311,7 @@ impl ChatPoller {
             bot_name: Arc::new(bot_name.into()),
             cursors: Arc::new(Mutex::new(HashMap::new())),
             metrics: None,
+            automatic_admission: None,
         }
     }
 
@@ -320,6 +349,7 @@ impl ChatPoller {
             .retain(|key, _| known_set.contains(key));
         drop(known_set);
         for key in known {
+            self.retry_automatic_routes(&key).await;
             if let Err(error) = self.poll_pr(&key).await {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.record_poll_pr_failure();
@@ -339,6 +369,10 @@ impl ChatPoller {
     }
 
     /// Merge both comment sources, advance the cursor, and dispatch new mentions for one PR.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "keep cursor advancement and claimed routes together"
+    )]
     async fn poll_pr(&self, key: &PrKey) -> Result<(), PollerError> {
         let issue_comments = self
             .forgejo
@@ -384,7 +418,7 @@ impl ChatPoller {
         // Claim every new mention in ascending id order. Claims are kept
         // per id, so one made by the webhook for a newer top-level comment
         // does not hide an older inline reply listed here.
-        let mut to_dispatch: Vec<(&PrReviewComment, bool)> = Vec::new();
+        let mut to_dispatch = Vec::new();
         for (&id, &(comment, is_inline)) in candidates.range(watermark.saturating_add(1)..) {
             // Case-insensitive to match the webhook handler's
             // is_bot_self. Forgejo logins are case-insensitively
@@ -395,10 +429,12 @@ impl ChatPoller {
             if comment.user.login.eq_ignore_ascii_case(&self.bot_login) {
                 continue; // never reply to ourselves
             }
-            if self.mentions_bot(&comment.body)
-                && claim_chat_comment(&self.cursors, key.clone(), id).await
+            if !self.mentions_bot(&comment.body) {
+                continue;
+            }
+            if let ChatClaim::Owned(route) = claim_chat_route(&self.cursors, key.clone(), id).await
             {
-                to_dispatch.push((comment, is_inline));
+                to_dispatch.push((comment, is_inline, route));
             }
         }
         // Everything listed this cycle is now handled, so move the
@@ -414,7 +450,7 @@ impl ChatPoller {
 
         // Thread roots are only needed for inline replies being answered;
         // build the anchor index once, over the deduplicated comments.
-        let roots = if to_dispatch.iter().any(|&(_, is_inline)| is_inline) {
+        let roots = if to_dispatch.iter().any(|entry| entry.1) {
             thread_roots(
                 candidates
                     .values()
@@ -425,7 +461,7 @@ impl ChatPoller {
             HashMap::new()
         };
 
-        for (comment, is_inline) in to_dispatch {
+        for (comment, is_inline, route) in to_dispatch {
             let reply_to = is_inline.then(|| thread_root_id(&roots, comment));
             let id = comment.id;
             let command = parse_chat_command(&comment.body, &self.bot_name);
@@ -443,7 +479,15 @@ impl ChatPoller {
                 bot_login: &self.bot_name,
                 reply_to_comment_id: reply_to,
             };
-            match handler.handle(ctx, command).await {
+            let selected = route
+                .get_or_init(|| handler.resolve_route(&ctx, &command))
+                .await;
+            if selected.needs_automatic_admission() {
+                self.schedule_automatic_route(key, id, &route).await;
+            } else {
+                finish_chat_route(&self.cursors, key, id, &route, false).await;
+            }
+            match handler.handle_resolved(ctx, command, selected).await {
                 Ok(()) => {
                     if let Some(metrics) = self.metrics.as_ref() {
                         metrics.record_poll_mention_dispatched();
@@ -466,10 +510,66 @@ impl ChatPoller {
         Ok(())
     }
 
+    /// Retry resolved handoffs before reading comments; capacity failures must
+    /// not disappear below the watermark or re-run classification or chat.
+    async fn retry_automatic_routes(&self, key: &PrKey) {
+        if self.automatic_admission.is_none() {
+            return;
+        }
+        let pending: Vec<_> = self
+            .cursors
+            .lock()
+            .await
+            .get(key)
+            .map_or_else(Vec::new, |cursor| {
+                cursor
+                    .pending_routes
+                    .iter()
+                    .filter_map(|(&id, route)| {
+                        route
+                            .get()
+                            .filter(|selected| selected.needs_automatic_admission())
+                            .map(|_| (id, Arc::clone(route)))
+                    })
+                    .collect()
+            });
+        for (id, route) in pending {
+            self.schedule_automatic_route(key, id, &route).await;
+        }
+    }
+
     /// For tests: bypass the spawn loop and run one pass synchronously.
     #[cfg(test)]
     pub(crate) async fn run_once_for_tests(&self) -> Result<(), PollerError> {
         self.poll_once().await
+    }
+
+    /// Claim a resolved comment route and hand it off if the admission queue has room.
+    async fn schedule_automatic_route(
+        &self,
+        key: &PrKey,
+        id: u64,
+        route: &Arc<OnceCell<CommandRoute>>,
+    ) {
+        let Some(state) = self.automatic_admission.as_ref() else {
+            return;
+        };
+        let Some(deps) = state.forgejo.as_ref() else {
+            return;
+        };
+        let Some(permit) = deps.review_candidates.reserve_comment() else {
+            return;
+        };
+        if finish_chat_route(&self.cursors, key, id, route, true).await {
+            forgejo_review::schedule_comment(
+                state,
+                deps.clone(),
+                key.owner.clone(),
+                key.repo.clone(),
+                key.pr_number,
+                permit,
+            );
+        }
     }
 
     /// Spawn the polling loop on the current tokio runtime. Runs
@@ -497,6 +597,15 @@ impl ChatPoller {
                 }
             }
         });
+    }
+
+    /// Enable draft re-review handoff through the same trusted Forgejo
+    /// admission queue as signed webhooks. Use the served gateway state.
+    #[inline]
+    #[must_use = "the returned poller shares the trusted admission queue"]
+    pub fn with_automatic_admission(mut self, state: AppState) -> Self {
+        self.automatic_admission = Some(state);
+        self
     }
 
     #[inline]
@@ -556,12 +665,89 @@ pub async fn claim_chat_comment(
     comment_id: u64,
 ) -> bool {
     let mut guard = cursors.lock().await;
-    match guard.entry(key) {
-        Entry::Vacant(slot) => {
-            slot.insert(CommentCursor::at(comment_id));
-            true
+    claim_comment(&mut guard, key, comment_id).1
+}
+
+/// Claim chat execution and share the route with a concurrent or late webhook.
+/// A skipped comment with no recorded route may still trigger an automatic follow-up.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) async fn claim_chat_route(
+    cursors: &SharedCommentCursors,
+    key: PrKey,
+    comment_id: u64,
+) -> ChatClaim {
+    let mut guard = cursors.lock().await;
+    let (cursor, claimed) = claim_comment(&mut guard, key, comment_id);
+    if claimed {
+        let route = Arc::new(OnceCell::new());
+        cursor.pending_routes.insert(comment_id, Arc::clone(&route));
+        ChatClaim::Owned(route)
+    } else if let Some(route) = cursor.pending_routes.get(&comment_id) {
+        ChatClaim::Pending(Arc::clone(route))
+    } else if cursor.selected_re_reviews.contains(&comment_id) {
+        ChatClaim::SelectedReReview
+    } else {
+        ChatClaim::Skipped
+    }
+}
+
+/// Complete a route and return whether the caller may schedule a follow-up.
+/// An automatic re-review stays pending until a caller has reserved capacity.
+/// Both direct and scheduled automatic re-reviews suppress later deliveries.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) async fn finish_chat_route(
+    cursors: &SharedCommentCursors,
+    key: &PrKey,
+    comment_id: u64,
+    route: &Arc<OnceCell<CommandRoute>>,
+    reserved: bool,
+) -> bool {
+    let Some(selected) = route.get() else {
+        return false;
+    };
+    let automatic = selected.needs_automatic_admission();
+    if automatic && !reserved {
+        return false;
+    }
+    let mut guard = cursors.lock().await;
+    let Some(cursor) = guard.get_mut(key) else {
+        return false;
+    };
+    if cursor
+        .pending_routes
+        .get(&comment_id)
+        .is_some_and(|pending| Arc::ptr_eq(pending, route))
+    {
+        cursor.pending_routes.remove(&comment_id);
+        if selected.is_re_review() {
+            cursor.selected_re_reviews.insert(comment_id);
+            return automatic;
         }
-        Entry::Occupied(mut slot) => slot.get_mut().claim(comment_id),
+    }
+    // Ordinary comment follow-ups still belong to the signed webhook,
+    // even if the poller had already finished its unrelated chat work.
+    reserved && !selected.is_re_review()
+}
+
+/// Claim an ID under the cursor lock, seeding the watermark on first sight.
+fn claim_comment(
+    cursors: &mut HashMap<PrKey, CommentCursor>,
+    key: PrKey,
+    comment_id: u64,
+) -> (&mut CommentCursor, bool) {
+    match cursors.entry(key) {
+        Entry::Vacant(slot) => (slot.insert(CommentCursor::at(comment_id)), true),
+        Entry::Occupied(slot) => {
+            let cursor = slot.into_mut();
+            let claimed = cursor.claim(comment_id);
+            (cursor, claimed)
+        }
     }
 }
 

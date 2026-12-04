@@ -1,20 +1,27 @@
 use crate::dedup::CheckResult;
+use crate::forgejo_review;
+use crate::forgejo_submissions::{Progress, Submissions};
 use crate::hmac::{verify, HmacError};
-use crate::poller::claim_chat_comment;
-use crate::AppState;
+use crate::poller::{claim_chat_route, finish_chat_route, ChatClaim};
+use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
-use ar_forge::ReviewHost;
-use ar_forgejo::{IssueCommentAction, IssueCommentEvent, PullRequestAction, PullRequestEvent};
+use ar_forge::PullRequestSummary;
+use ar_forgejo::webhook::{Comment, Issue, Repository};
+use ar_forgejo::{Client, IssueCommentAction, PullRequestAction, PullRequestEvent};
+use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
-use ar_orchestrator::JobDispatcher;
 use ar_orchestrator::ReviewJob;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
-use serde::Deserialize;
+use core::future::Future;
+use core::time::Duration;
+use serde::{de::IgnoredAny, Deserialize};
 use subtle::ConstantTimeEq as _;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 
 /// Forgejo's HMAC signature header.
 const SIG_HEADER: &str = "x-forgejo-signature";
@@ -24,10 +31,102 @@ const FALLBACK_SIG_HEADER: &str = "x-gitea-signature";
 const EVENT_HEADER: &str = "x-forgejo-event";
 /// Legacy Gitea-compatible event type header.
 const FALLBACK_EVENT_HEADER: &str = "x-gitea-event";
+/// Detailed event type disambiguating comment deliveries from submitted reviews.
+const EVENT_TYPE_HEADER: &str = "x-forgejo-event-type";
+/// Legacy Gitea-compatible detailed event type.
+const FALLBACK_EVENT_TYPE_HEADER: &str = "x-gitea-event-type";
 /// Forgejo's delivery identifier header.
 const DELIVERY_HEADER: &str = "x-forgejo-delivery";
 /// Legacy Gitea-compatible delivery identifier header.
 const FALLBACK_DELIVERY_HEADER: &str = "x-gitea-delivery";
+
+/// Why a signed PR candidate could not be scheduled.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateRejection {
+    /// The delivery was already recorded.
+    Duplicate,
+    /// The watch queue cannot fit this revision.
+    Full,
+}
+
+impl CandidateRejection {
+    /// Claim a delivery before queueing its watch.
+    pub(crate) async fn check_duplicate(duplicate: impl Future<Output = bool>) -> Result<(), Self> {
+        if duplicate.await {
+            return Err(Self::Duplicate);
+        }
+        Ok(())
+    }
+}
+
+/// The only edit fields that can materially change review context.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+#[derive(Deserialize)]
+pub(crate) struct ReviewEdits {
+    /// Description change, if present.
+    body: Option<PreviousValue>,
+    /// Title change, if present.
+    title: Option<PreviousValue>,
+}
+
+/// Detect a changed field without reading its old value.
+#[derive(Deserialize)]
+struct PreviousValue {
+    /// GitHub can send a null previous body. Only field presence matters.
+    #[serde(rename = "from")]
+    _from: IgnoredAny,
+}
+
+impl ReviewEdits {
+    /// Whether the delivery changes review context.
+    pub(crate) const fn affects_review(&self) -> bool {
+        self.body.is_some() || self.title.is_some()
+    }
+}
+
+/// Forgejo actor fields used to exclude automated follow-ups.
+#[derive(Deserialize)]
+struct CommentSender {
+    /// Bot marker on newer servers.
+    #[serde(default)]
+    is_bot: bool,
+    /// Login used to identify the configured bot on older servers.
+    login: String,
+}
+
+/// Native Forgejo PR comments can use `is_pull`; older issue comments use the issue marker.
+#[derive(Deserialize)]
+struct CommentEvent {
+    /// Determines whether this is a new comment.
+    action: IssueCommentAction,
+    /// Comment used for both normal discussion and mention commands.
+    comment: Comment,
+    /// Native flag indicating PR discussion.
+    #[serde(default)]
+    is_pull: bool,
+    /// PR number and legacy PR marker.
+    issue: Issue,
+    /// Target repository, even on a fork PR.
+    repository: Repository,
+    /// Actor responsible for the event.
+    sender: CommentSender,
+}
+
+/// Additional payload fields required when a Forgejo PR is edited.
+#[derive(Deserialize)]
+struct ForgejoEdit {
+    /// Changed fields, if reported by the server.
+    changes: Option<ReviewEdits>,
+    /// Actor responsible for editing the PR.
+    sender: CommentSender,
+}
 
 /// Repository host selected by the CI review request.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -67,13 +166,8 @@ struct CiReviewRequest {
 ///
 /// 1. HMAC-verifies the body against the configured secret.
 /// 2. Dispatches by `X-Forgejo-Event`.
-/// 3. For `pull_request`, decodes the payload and records acceptance without
-///    dispatching review work; CI-triggered reviews use `/reviews/ci`.
+/// 3. For `pull_request`, defers admission to the trusted repository policy.
 #[inline]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "Keep throttling, signature verification, deduplication, and routing in processing order"
-)]
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     // GitHub-only gateways run without a Forgejo webhook secret. HMAC
     // accepts an empty key, so refuse the route outright rather than
@@ -119,52 +213,39 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .unwrap_or("");
     state.metrics.record_event(event);
 
-    // Delivery dedup: a Forgejo retry of the same delivery
-    // (network blip, gateway restart) gets the same
-    // X-Forgejo-Delivery UUID. We've already verified HMAC, so
-    // bouncing duplicates here saves the orchestrator from a
-    // racing second dispatch.
-    if let Some(dedup) = state.webhook_dedup.as_ref() {
-        let delivery_id = headers
-            .get(DELIVERY_HEADER)
-            .or_else(|| headers.get(FALLBACK_DELIVERY_HEADER))
-            .and_then(|value| value.to_str().ok());
-        if let Some(id) = delivery_id {
-            match dedup.check_and_record(id).await {
-                Ok(CheckResult::Duplicate) => {
-                    state.metrics.record_duplicate();
-                    tracing::debug!(
-                        delivery_id = id,
-                        "duplicate delivery; replying OK without dispatch"
-                    );
-                    return (StatusCode::OK, "duplicate").into_response();
-                }
-                Ok(CheckResult::FirstSight) => {}
-                Err(error) => {
-                    // Fail-open: if the dedup store is unreachable
-                    // (disk full, sqlx pool exhausted), prefer
-                    // dispatching a possible duplicate over silently
-                    // dropping a real webhook. The unbounded growth
-                    // of duplicate dispatches is bounded by the
-                    // upstream review_history check; missed dispatches
-                    // are not.
-                    tracing::warn!(
-                        %error,
-                        delivery_id = id,
-                        "dedup check failed; dispatching anyway"
-                    );
-                }
-            }
-        }
-        // No header present: nothing to dedup against. Fall
-        // through. Self-hosted Forgejo always sets the header
-        // when configured to do so; old versions or custom
-        // webhook posters might not.
+    let delivery_id = headers
+        .get(DELIVERY_HEADER)
+        .or_else(|| headers.get(FALLBACK_DELIVERY_HEADER))
+        .and_then(|value| value.to_str().ok());
+    let event_type = headers
+        .get(EVENT_TYPE_HEADER)
+        .or_else(|| headers.get(FALLBACK_EVENT_TYPE_HEADER))
+        .and_then(|value| value.to_str().ok());
+    if matches!(
+        (event, event_type),
+        ("pull_request_comment", Some("pull_request_review_comment"))
+            | (
+                "pull_request_approved",
+                Some("pull_request_review_approved")
+            )
+            | (
+                "pull_request_rejected",
+                Some("pull_request_review_rejected")
+            )
+    ) {
+        return process_forgejo_review(&state, &body).await;
+    }
+    if matches!(event, "issue_comment" | "pull_request_comment") {
+        return handle_issue_comment(&state, &body, delivery_id).await;
+    }
+    if event == "pull_request" {
+        return handle_pull_request(&state, &body, delivery_id).await;
+    }
+    if is_duplicate(&state, delivery_id).await {
+        return (StatusCode::OK, "duplicate").into_response();
     }
 
     match event {
-        "pull_request" => handle_pull_request(&state, &body).await,
-        "issue_comment" => handle_issue_comment(&state, &body).await,
         "ping" => (StatusCode::OK, "pong").into_response(),
         other => {
             tracing::debug!(event = other, "ignoring webhook event");
@@ -173,111 +254,285 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
     }
 }
 
-/// Filters comment events and hands recognized mentions off to the chat handler.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "Keep comment filtering, cursor claiming, and chat handoff in processing order"
-)]
-async fn handle_issue_comment(state: &AppState, body: &[u8]) -> Response {
-    let evt: IssueCommentEvent = match serde_json::from_slice(body) {
+/// A submitted review can publish pending replies. Treat it as a wakeup only:
+/// reconciliation independently fetches and evaluates the actual owned threads.
+async fn process_forgejo_review(state: &AppState, body: &[u8]) -> Response {
+    #[derive(Deserialize)]
+    struct Submission {
+        action: String,
+        sender: CommentSender,
+    }
+    let (Ok(submission), Ok(pr), Some(forgejo)) = (
+        serde_json::from_slice::<Submission>(body),
+        serde_json::from_slice::<PullRequestEvent>(body),
+        state.forgejo.as_ref(),
+    ) else {
+        return (StatusCode::ACCEPTED, "").into_response();
+    };
+    if submission.action != "reviewed"
+        || submission.sender.is_bot
+        || is_bot_self(&submission.sender.login, &state.bot_login)
+    {
+        return (StatusCode::ACCEPTED, "").into_response();
+    }
+    let owner = pr.repository.owner.login;
+    let repo = pr.repository.name;
+    if !is_safe_repo_path_segment(&owner) || !is_safe_repo_path_segment(&repo) {
+        return (StatusCode::ACCEPTED, "").into_response();
+    }
+    let Some(_permit) = forgejo.review_candidates.reserve_submission_scan() else {
+        return reject(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Forgejo review inventory queue is full",
+        );
+    };
+    let inventory = forgejo
+        .host
+        .review_submission_inventory(&owner, &repo, pr.number);
+    let Ok(Ok(reviews)) = timeout(Duration::from_secs(5), inventory).await else {
+        return reject(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Forgejo review inventory unavailable",
+        );
+    };
+    let key = PrKey {
+        owner: owner.to_ascii_lowercase(),
+        repo: repo.to_ascii_lowercase(),
+        pr_number: pr.number,
+    };
+    // Forgejo replays change UUIDs and the signed body has no review ID.
+    // Checkpoint a complete inventory without matching a row to this delivery.
+    let progress = async {
+        let store = forgejo
+            .submissions
+            .get_or_try_init(|| Submissions::open(None))
+            .await?;
+        store.observe(&key, &submission.sender.login, reviews).await
+    }
+    .await;
+    match progress {
+        Ok(Progress::Baseline) => (StatusCode::OK, "review inventory initialized").into_response(),
+        Ok(Progress::New | Progress::Unchanged) => {
+            // An unchanged replay may still be useful if an earlier wakeup is pending.
+            forgejo_review::start_submission(state, forgejo, key).await;
+            if matches!(progress, Ok(Progress::New)) {
+                (StatusCode::ACCEPTED, "").into_response()
+            } else {
+                (StatusCode::OK, "no new reviews").into_response()
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not checkpoint Forgejo review inventory");
+            reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Forgejo review checkpoint unavailable",
+            )
+        }
+    }
+}
+
+/// Claim the delivery and reserve a follow-up slot before resolving chat intent.
+async fn admit_pr_comment(
+    state: &AppState,
+    forgejo: &ForgejoDeps,
+    evt: &CommentEvent,
+    automatic_follow_up: bool,
+) -> Result<Option<OwnedSemaphorePermit>, CandidateRejection> {
+    // Reserve queue capacity before recording any key so rejected comments can be retried.
+    let follow_up_permit = if automatic_follow_up {
+        Some(
+            forgejo
+                .review_candidates
+                .reserve_comment()
+                .ok_or(CandidateRejection::Full)?,
+        )
+    } else {
+        None
+    };
+    // Native Forgejo replay uses a new delivery UUID. The comment identity
+    // is the same for both a retry with the same UUID and a native replay.
+    let comment_key = format!(
+        "forgejo:follow-up:{}/{}/{}/{}",
+        evt.repository.owner.login.to_ascii_lowercase(),
+        evt.repository.name.to_ascii_lowercase(),
+        evt.issue.number,
+        evt.comment.id
+    );
+    CandidateRejection::check_duplicate(is_duplicate(state, Some(&comment_key))).await?;
+    Ok(follow_up_permit)
+}
+
+/// Claim a delivery or a stable comment identity, using the configured backing.
+async fn is_duplicate(state: &AppState, identity: Option<&str>) -> bool {
+    let (Some(dedup), Some(key)) = (state.webhook_dedup.as_ref(), identity) else {
+        return false;
+    };
+    match dedup.check_and_record(key).await {
+        Ok(CheckResult::Duplicate) => {
+            state.metrics.record_duplicate();
+            true
+        }
+        Ok(CheckResult::FirstSight) => false,
+        Err(error) => {
+            // If storage is unavailable, prefer a possible duplicate to dropping a comment.
+            tracing::warn!(%error, key, "dedup check failed; dispatching anyway");
+            false
+        }
+    }
+}
+
+/// Schedules automatic follow-ups unless chat owns the re-review.
+async fn handle_issue_comment(
+    state: &AppState,
+    body: &[u8],
+    delivery_id: Option<&str>,
+) -> Response {
+    let evt: CommentEvent = match serde_json::from_slice(body) {
         Ok(event) => event,
         Err(error) => {
             state.metrics.record_payload_failure();
             return reject(StatusCode::BAD_REQUEST, &format!("payload decode: {error}"));
         }
     };
-    // Only act on freshly-created comments. Edited comments would
-    // re-fire the bot and produce duplicate replies (the user
-    // edited their `@bot help` to add another mention; Forgejo
-    // sends a second webhook). Deleted comments shouldn't trigger
-    // anything either — the user already removed the mention.
-    if evt.action != IssueCommentAction::Created {
-        tracing::debug!(
-            action = ?evt.action,
-            "ignoring non-Created issue_comment action"
-        );
-        return (StatusCode::ACCEPTED, "").into_response();
-    }
-    if !evt.is_pull_request_comment() {
-        // Plain issue (not PR) — ignored.
-        return (StatusCode::ACCEPTED, "").into_response();
-    }
-    if is_bot_self(&evt.sender.login, &state.bot_login) {
-        // Bot's own comments must be ignored to avoid loops.
-        return (StatusCode::ACCEPTED, "").into_response();
-    }
-    let cmd = parse_chat_command(&evt.comment.body, &state.bot_name);
-    if matches!(cmd, ChatCommand::NotMentioned) {
-        return (StatusCode::ACCEPTED, "").into_response();
-    }
-    state.metrics.record_chat_command();
-
-    if let Some(cursors) = state.chat_comment_cursors.as_ref() {
-        let key = PrKey {
-            owner: evt.repository.owner.login.clone(),
-            repo: evt.repository.name.clone(),
-            pr_number: evt.issue.number,
-        };
-        if !claim_chat_comment(cursors, key, evt.comment.id).await {
-            // Either already dispatched (by the poller or an earlier
-            // delivery) or below the poll watermark. The latter can drop
-            // a top-level mention created mid-poll-cycle whose webhook
-            // arrives late; logged so operators can spot it.
-            tracing::debug!(
-                owner = %evt.repository.owner.login,
-                repo = %evt.repository.name,
-                pr = evt.issue.number,
-                comment_id = evt.comment.id,
-                "chat mention already claimed or below the poll watermark; skipping"
-            );
-            return (StatusCode::ACCEPTED, "").into_response();
+    // Edits, deletions, non-PR issue comments and bot comments do not trigger reviews or chat.
+    let human_pr_creation = evt.action == IssueCommentAction::Created
+        && (evt.is_pull || evt.issue.pull_request.is_some())
+        && !evt.sender.is_bot
+        && !is_bot_self(&evt.sender.login, &state.bot_login);
+    let command = human_pr_creation.then(|| parse_chat_command(&evt.comment.body, &state.bot_name));
+    let admission = match (human_pr_creation, state.forgejo.as_ref()) {
+        (true, Some(forgejo)) => admit_pr_comment(state, forgejo, &evt, true).await,
+        _ => CandidateRejection::check_duplicate(is_duplicate(state, delivery_id))
+            .await
+            .map(|()| None),
+    };
+    let reservation = match admission {
+        Ok(permit) => permit,
+        Err(error) => return candidate_response(Err(error), true),
+    };
+    let follow_up = reservation
+        .zip(state.forgejo.as_ref())
+        .map(|(permit, forgejo)| {
+            let app = state.clone();
+            let deps = forgejo.clone();
+            let owner = evt.repository.owner.login.clone();
+            let repo = evt.repository.name.clone();
+            let number = evt.issue.number;
+            move || forgejo_review::schedule_comment(&app, deps, owner, repo, number, permit)
+        });
+    match command.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) {
+        Some(parsed) => route_comment_chat(state, evt, parsed, follow_up).await,
+        None => {
+            if let Some(schedule) = follow_up {
+                schedule();
+            }
         }
     }
+    (StatusCode::ACCEPTED, "").into_response()
+}
 
-    // Hand off to the chat handler if it's wired up. Spawn the work so
-    // the webhook ack stays fast — chat replies typically involve at
-    // least one Forgejo round-trip and may include an LLM embed.
-    if let Some(chat) = state.chat.clone() {
-        let owner = evt.repository.owner.login.clone();
-        let repo = evt.repository.name.clone();
-        let issue_number = evt.issue.number;
-        let commenter_login = evt.sender.login.clone();
-        let bot_login = Arc::clone(&state.bot_login);
-        let cmd_for_log = format!("{cmd:?}");
-        let dispatcher = Arc::clone(&state.dispatcher);
-        tokio::spawn(async move {
-            let handler = ChatHandler {
-                host: chat.forgejo.as_ref(),
-                llm: &chat.llm,
-                learnings: chat.learnings.as_ref(),
-                dispatcher: Some(dispatcher),
-            };
-            let ctx = ChatContext {
-                owner: &owner,
-                repo: &repo,
-                issue_number,
-                commenter_login: &commenter_login,
-                bot_login: &bot_login,
-                reply_to_comment_id: None,
-            };
-            if let Err(error) = handler.handle(ctx, cmd).await {
-                tracing::error!(
-                    %owner, %repo, issue = issue_number, %error,
-                    command = %cmd_for_log,
-                    "chat handler failed"
-                );
-            }
-        });
-    } else {
+/// Classify once, including when the poller has already claimed chat execution.
+async fn route_comment_chat(
+    state: &AppState,
+    evt: CommentEvent,
+    command: ChatCommand,
+    follow_up: Option<impl FnOnce() + Send + 'static>,
+) {
+    state.metrics.record_chat_command();
+    let Some(chat) = state.chat.clone() else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         state.metrics.record_chat_unconfigured();
         tracing::warn!(
             repo = %evt.repository.full_name,
             issue = evt.issue.number,
-            command = ?cmd,
+            ?command,
             "chat command received but ChatDeps not configured; ignoring"
         );
+        return;
+    };
+    let key = PrKey {
+        owner: evt.repository.owner.login,
+        repo: evt.repository.name,
+        pr_number: evt.issue.number,
+    };
+    let comment_id = evt.comment.id;
+    let cursors = state.chat_comment_cursors.clone();
+    let claim = if let Some(shared) = cursors.as_ref() {
+        Some(claim_chat_route(shared, key.clone(), comment_id).await)
+    } else {
+        None
+    };
+    if matches!(
+        claim,
+        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped)
+    ) {
+        tracing::debug!(
+            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
+            "chat mention already claimed or below the poll watermark; skipping chat"
+        );
     }
-    (StatusCode::ACCEPTED, "").into_response()
+    let (owns_chat, route) = match claim {
+        None => (true, None),
+        Some(ChatClaim::Owned(route)) => (true, Some(route)),
+        Some(ChatClaim::Pending(route)) if follow_up.is_some() => (false, Some(route)),
+        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview) => return,
+        Some(ChatClaim::Skipped) => {
+            if let Some(schedule) = follow_up {
+                schedule();
+            }
+            return;
+        }
+    };
+
+    let commenter_login = evt.sender.login;
+    let bot_login = Arc::clone(&state.bot_login);
+    let cmd_for_log = format!("{command:?}");
+    let dispatcher = Arc::clone(&state.dispatcher);
+    tokio::spawn(async move {
+        let handler = ChatHandler {
+            host: chat.forgejo.as_ref(),
+            llm: &chat.llm,
+            learnings: chat.learnings.as_ref(),
+            dispatcher: Some(dispatcher),
+        };
+        let ctx = ChatContext {
+            owner: &key.owner,
+            repo: &key.repo,
+            issue_number: key.pr_number,
+            commenter_login: &commenter_login,
+            bot_login: &bot_login,
+            reply_to_comment_id: None,
+        };
+        let local;
+        let selected = if let Some(cell) = route.as_ref() {
+            cell.get_or_init(|| handler.resolve_route(&ctx, &command))
+                .await
+        } else {
+            local = handler.resolve_route(&ctx, &command).await;
+            &local
+        };
+        let schedule_follow_up =
+            if let (Some(shared), Some(cell)) = (cursors.as_ref(), route.as_ref()) {
+                finish_chat_route(shared, &key, comment_id, cell, follow_up.is_some()).await
+            } else {
+                !selected.is_re_review() || selected.needs_automatic_admission()
+            };
+        if let Some(schedule) = follow_up.filter(|_| schedule_follow_up) {
+            schedule();
+        }
+        if !owns_chat {
+            return;
+        }
+        if let Err(error) = handler.handle_resolved(ctx, command, selected).await {
+            tracing::error!(
+                owner = %key.owner, repo = %key.repo, issue = key.pr_number, %error,
+                command = %cmd_for_log,
+                "chat handler failed"
+            );
+        }
+    });
 }
 
 /// Checks whether the sender is the configured bot account.
@@ -317,12 +572,12 @@ pub async fn handle_ci_review(
         return reject(StatusCode::BAD_REQUEST, "unsafe owner/repo path segment");
     }
 
-    let (host, dispatcher): (&dyn ReviewHost, &Arc<dyn JobDispatcher>) = match req.provider {
+    let host = match req.provider {
         CiProvider::Forgejo => {
             let Some(forgejo) = deps.forgejo.as_ref() else {
                 return reject(StatusCode::NOT_FOUND, "forgejo provider not configured");
             };
-            (forgejo.as_ref(), &state.dispatcher)
+            forgejo
         }
         CiProvider::Github => {
             if state.github.is_none() {
@@ -349,21 +604,74 @@ pub async fn handle_ci_review(
     if pr.draft || !pr.state.eq_ignore_ascii_case("open") {
         return reject(StatusCode::CONFLICT, "pull request is not reviewable");
     }
+    let triggers = &state.forgejo_triggers;
+    if triggers
+        .load(host, &req.owner, &req.repo, &pr.base.ref_name)
+        .await
+        .veto_callback()
+    {
+        return (
+            StatusCode::ACCEPTED,
+            "forgejo reviews are triggered by webhooks",
+        )
+            .into_response();
+    }
 
-    dispatcher
-        .dispatch(ReviewJob {
-            owner: req.owner,
-            repo: req.repo,
-            pr_number: req.pr_number,
-            head_sha: req.head_sha,
-            pr_title: pr.title,
-            pr_body: pr.body,
-            base_sha: Some(pr.base.sha),
-            force: req.force,
-        })
+    let worker_host = Arc::clone(host);
+    let worker_triggers = Arc::clone(triggers);
+    let metrics = Arc::clone(&state.metrics);
+    let key = PrKey {
+        owner: req.owner.clone(),
+        pr_number: req.pr_number,
+        repo: req.repo.clone(),
+    };
+    state
+        .dispatcher
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                let job = prepare_ci_job(&worker_host, &worker_triggers, req).await;
+                if job.is_some() {
+                    metrics.record_job_dispatched();
+                }
+                job
+            }),
+        )
         .await;
-    state.metrics.record_job_dispatched();
     (StatusCode::ACCEPTED, "").into_response()
+}
+
+/// Revalidate a legacy callback after waiting for a review worker.
+async fn prepare_ci_job(
+    host: &Client,
+    triggers: &forgejo_review::TriggerHistory,
+    req: CiReviewRequest,
+) -> Option<PreparedReview> {
+    let pr: PullRequestSummary = host
+        .get_pull_request(&req.owner, &req.repo, req.pr_number)
+        .await
+        .ok()?;
+    if pr.head.sha != req.head_sha
+        || pr.draft
+        || !pr.state.eq_ignore_ascii_case("open")
+        || triggers
+            .load(host, &req.owner, &req.repo, &pr.base.ref_name)
+            .await
+            .veto_callback()
+    {
+        return None;
+    }
+    let job = ReviewJob {
+        owner: req.owner,
+        repo: req.repo,
+        pr_number: req.pr_number,
+        head_sha: req.head_sha,
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
+        force: req.force,
+    };
+    Some(PreparedReview::new(job, pr))
 }
 
 /// Checks that a repository owner or name is safe as a single path segment.
@@ -378,20 +686,65 @@ pub(crate) fn is_safe_repo_path_segment(segment: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Acknowledges pull request intake without dispatching a semantic review.
+/// Lifecycle deliveries retain their existing acknowledgement on saturation.
 #[expect(
-    clippy::unused_async,
-    reason = "Keep event handlers awaited uniformly at the webhook routing boundary"
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
 )]
-async fn handle_pull_request(state: &AppState, body: &[u8]) -> Response {
-    let evt: PullRequestEvent = match serde_json::from_slice(body) {
+pub(crate) fn candidate_response(
+    result: Result<(), CandidateRejection>,
+    retry_on_full: bool,
+) -> Response {
+    match result {
+        Ok(()) => (StatusCode::ACCEPTED, "").into_response(),
+        Err(CandidateRejection::Duplicate) => (StatusCode::OK, "duplicate").into_response(),
+        Err(CandidateRejection::Full) => {
+            tracing::warn!("PR review candidate queue is full");
+            if retry_on_full {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PR review candidate queue is full",
+                );
+            }
+            (StatusCode::ACCEPTED, "").into_response()
+        }
+    }
+}
+
+/// Acknowledge a signed PR delivery and schedule admission for lifecycle events.
+async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<&str>) -> Response {
+    let parsed: Result<PullRequestEvent, _> = serde_json::from_slice(body);
+    let admission = parsed.as_ref().ok().and_then(|evt| {
+        Some((
+            state.forgejo.as_ref()?,
+            admission_trigger(evt.action, body, &state.bot_login)?,
+        ))
+    });
+    let retry_on_full = matches!(admission, Some((_, forgejo_review::Trigger::FollowUp)));
+    let duplicate = || is_duplicate(state, delivery_id);
+    if !retry_on_full && duplicate().await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    let evt = match parsed {
         Ok(event) => event,
         Err(error) => {
             state.metrics.record_payload_failure();
             return reject(StatusCode::BAD_REQUEST, &format!("payload decode: {error}"));
         }
     };
-    if !is_actionable(&evt, &state.bot_login) {
+    if let Some((forgejo, trigger)) = admission {
+        let result = forgejo_review::schedule(state, forgejo.clone(), evt, trigger, async {
+            retry_on_full && duplicate().await
+        })
+        .await;
+        return candidate_response(result, retry_on_full);
+    }
+    accept_without_review(&evt, &state.bot_login)
+}
+
+/// Preserve acknowledgement and diagnostics when no automatic watch applies.
+fn accept_without_review(evt: &PullRequestEvent, bot_login: &str) -> Response {
+    if !is_actionable(evt, bot_login) {
         tracing::debug!(action = ?evt.action, "ignoring non-review-triggering action");
         return (StatusCode::ACCEPTED, "").into_response();
     }
@@ -407,6 +760,39 @@ async fn handle_pull_request(state: &AppState, body: &[u8]) -> Response {
         "accepted PR webhook without dispatching review",
     );
     (StatusCode::ACCEPTED, "").into_response()
+}
+
+/// Identify candidate events and mark those that may restore same-head eligibility.
+fn admission_trigger(
+    action: PullRequestAction,
+    body: &[u8],
+    bot_login: &str,
+) -> Option<forgejo_review::Trigger> {
+    use forgejo_review::Trigger;
+    match action {
+        PullRequestAction::Opened | PullRequestAction::Synchronized => Some(Trigger::Push),
+        PullRequestAction::ReadyForReview | PullRequestAction::Reopened => {
+            Some(Trigger::Transition)
+        }
+        // A title edit also covers Forgejo's draft removal; live policy decides eligibility.
+        PullRequestAction::Edited => {
+            let edit: ForgejoEdit = serde_json::from_slice(body).ok()?;
+            (!edit.sender.is_bot
+                && !is_bot_self(&edit.sender.login, bot_login)
+                && edit.changes.is_some_and(|changes| changes.affects_review()))
+            .then_some(Trigger::FollowUp)
+        }
+        PullRequestAction::Assigned
+        | PullRequestAction::Closed
+        | PullRequestAction::Demilestoned
+        | PullRequestAction::Labeled
+        | PullRequestAction::Milestoned
+        | PullRequestAction::Other
+        | PullRequestAction::ReviewRequestRemoved
+        | PullRequestAction::ReviewRequested
+        | PullRequestAction::Unassigned
+        | PullRequestAction::Unlabeled => None,
+    }
 }
 
 /// Checks whether the PR action is relevant to the configured reviewer.
@@ -445,10 +831,14 @@ fn reject(status: StatusCode, msg: &str) -> Response {
     reason = "Sequential HTTP test steps reuse request and response names once the prior step has been checked"
 )]
 mod tests {
+    #[path = "forgejo_review_cases.rs"]
+    mod forgejo_review_cases;
+
     use super::*;
     use crate::build_router;
     use ::hmac::{Hmac, KeyInit as _, Mac as _};
     use alloc::sync::Arc;
+    use ar_orchestrator::dispatcher::ReviewPreparation;
     use ar_orchestrator::{JobDispatcher, NoOpDispatcher};
     use async_trait::async_trait;
     use axum::body::{to_bytes, Body};
@@ -457,6 +847,7 @@ mod tests {
     use http_body_util::BodyExt as _;
     use sha2::Sha256;
     use std::sync::Mutex;
+    use tokio::sync::oneshot;
     use tower::ServiceExt as _;
 
     const PR_NUMBER: u64 = 42;
@@ -483,6 +874,18 @@ mod tests {
     impl JobDispatcher for RecordingDispatcher {
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
+        }
+
+        async fn dispatch_when_ready_with_completion(
+            &self,
+            _key: PrKey,
+            prepare: ReviewPreparation,
+            complete: oneshot::Sender<()>,
+        ) {
+            if let Some(review) = prepare.await {
+                self.dispatch(review.job).await;
+                let _closed = complete.send(());
+            }
         }
     }
 
@@ -631,6 +1034,113 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn signed_forgejo_pr_webhook_dispatches_without_reading_ci_after_opt_in() {
+        use ar_forgejo::Client as ForgejoClient;
+        use core::sync::atomic::{AtomicU16, Ordering};
+        use tokio::time::{sleep, timeout};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
+
+        let forgejo = MockServer::start().await;
+        let number: u64 = 7;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": number, "title": "live title", "state": "open",
+                "head": {"ref": "topic", "sha": "deadbeef"},
+                "base": {"ref": "main", "sha": "cafef00d"}
+            })))
+            .mount(&forgejo)
+            .await;
+        let config_response = Arc::new(AtomicU16::new(200));
+        let config = Arc::clone(&config_response);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
+            .and(query_param("ref", "main"))
+            .respond_with(move |_: &MockRequest| match config.load(Ordering::SeqCst) {
+                200 => ResponseTemplate::new(200)
+                    .set_body_string("automatic_review:\n  forgejo_trigger: webhook\n"),
+                201 => ResponseTemplate::new(200).set_body_string("{}"),
+                422 => ResponseTemplate::new(200)
+                    .set_body_string("automatic_review:\n  forgejo_trigger: invalid\n"),
+                status => ResponseTemplate::new(status),
+            })
+            .mount(&forgejo)
+            .await;
+        let recorder = RecordingDispatcher::new();
+        let client = Arc::new(ForgejoClient::new(&forgejo.uri(), "forgejo-token").unwrap());
+        let app = build_router(
+            AppState::new("s", Arc::<RecordingDispatcher>::clone(&recorder))
+                .with_forgejo(Arc::clone(&client))
+                .with_ci_review_endpoint("action-token", client),
+        );
+        let body = pr_payload("opened", false);
+        let req = Request::post("/webhooks/forgejo")
+            .header(EVENT_HEADER, "pull_request")
+            .header(SIG_HEADER, sign("s", &body))
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let dispatched = timeout(Duration::from_secs(2), async {
+            loop {
+                let jobs = recorder.jobs();
+                if !jobs.is_empty() {
+                    break jobs;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            dispatched.is_ok(),
+            "signed PR webhook should start review in webhook mode"
+        );
+        let jobs = dispatched.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].pr_title, "live title");
+        for request in forgejo.received_requests().await.unwrap() {
+            assert!(
+                matches!(
+                    request.url.path(),
+                    "/api/v1/repos/o/r/pulls/7" | "/api/v1/repos/o/r/raw/.auto_review.yaml"
+                ),
+                "unexpected API request: {}",
+                request.url
+            );
+        }
+
+        for status in [503, 404, 422] {
+            config_response.store(status, Ordering::SeqCst);
+            let response = app
+                .clone()
+                .oneshot(legacy_ci_request(number))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "status {status}");
+            assert_eq!(
+                recorder.jobs().len(),
+                1,
+                "status {status} bypassed webhook opt-in"
+            );
+        }
+
+        // A freshly readable config selecting default CI can undo the opt-in.
+        for (status, expected_jobs) in [(201, 2), (503, 3)] {
+            config_response.store(status, Ordering::SeqCst);
+            let response = app
+                .clone()
+                .oneshot(legacy_ci_request(number))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert_eq!(recorder.jobs().len(), expected_jobs);
+        }
     }
 
     #[tokio::test]
@@ -914,10 +1424,125 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ci_review_endpoint_fetches_matching_pr_and_dispatches_review_job() {
+    async fn ci_review_endpoint_acknowledges_base_branch_webhook_opt_in_without_dispatch() {
         use ar_forgejo::Client as ForgejoClient;
-        use wiremock::matchers::{header, method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let forgejo = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": PR_NUMBER, "title": "feature", "state": "open",
+                "head": {"ref": "topic", "sha": "deadbeef"},
+                "base": {"ref": "main", "sha": "cafef00d"}
+            })))
+            .mount(&forgejo)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
+            .and(query_param("ref", "main"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("automatic_review:\n  forgejo_trigger: webhook\n"),
+            )
+            .mount(&forgejo)
+            .await;
+        let recorder = RecordingDispatcher::new();
+        let client = Arc::new(ForgejoClient::new(&forgejo.uri(), "forgejo-token").unwrap());
+        let app = build_router(
+            AppState::new("s", Arc::<RecordingDispatcher>::clone(&recorder))
+                .with_ci_review_endpoint("action-token", client),
+        );
+        let req = Request::post("/reviews/ci")
+            .header("authorization", "Bearer action-token")
+            .body(Body::from(
+                r#"{"owner":"o","repo":"r","pr_number":42,"head_sha":"deadbeef"}"#,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(
+            recorder.jobs().is_empty(),
+            "webhook mode must suppress the legacy CI dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn ci_review_endpoint_fetches_matching_pr_and_dispatches_review_job() {
+        ci_review_with_worker_policy(false).await;
+    }
+
+    #[tokio::test]
+    async fn ci_review_endpoint_discarded_when_repository_switches_before_worker_admission() {
+        ci_review_with_worker_policy(true).await;
+    }
+
+    fn legacy_ci_request(pr_number: u64) -> Request<Body> {
+        Request::post("/reviews/ci")
+            .header("authorization", "Bearer action-token")
+            .body(Body::from(
+                serde_json::json!({
+                    "owner": "o", "repo": "r", "pr_number": pr_number,
+                    "head_sha": "deadbeef", "force": true
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ci_review_endpoint_dispatches_legacy_callbacks_during_config_failures() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let forgejo = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": PR_NUMBER, "title": "feature", "state": "open",
+                "head": {"ref": "topic", "sha": "deadbeef"},
+                "base": {"ref": "main", "sha": "cafef00d"}
+            })))
+            .mount(&forgejo)
+            .await;
+        let recorder = RecordingDispatcher::new();
+        let client = Arc::new(Client::new(&forgejo.uri(), "forgejo-token").unwrap());
+        let app = build_router(
+            AppState::new("s", Arc::<RecordingDispatcher>::clone(&recorder))
+                .with_ci_review_endpoint("action-token", client),
+        );
+        let failures = [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(200).set_body_string("broken: ["),
+            ResponseTemplate::new(200)
+                .set_body_string("automatic_review:\n  forgejo_trigger: invalid\n"),
+        ];
+        for (index, failure) in failures.into_iter().enumerate() {
+            let _policy = Mock::given(method("GET"))
+                .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
+                .respond_with(failure)
+                .expect(2)
+                .mount_as_scoped(&forgejo)
+                .await;
+            let response = app
+                .clone()
+                .oneshot(legacy_ci_request(PR_NUMBER))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "failure {index}");
+            assert_eq!(recorder.jobs().len(), index + 1, "failure {index}");
+        }
+    }
+
+    async fn ci_review_with_worker_policy(switch_to_webhook: bool) {
+        use ar_forgejo::Client as ForgejoClient;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
         let forgejo = MockServer::start().await;
         Mock::given(method("GET"))
@@ -930,7 +1555,21 @@ mod tests {
                 "head": {"ref": "topic", "sha": "deadbeef"},
                 "base": {"ref": "main", "sha": "cafef00d"}
             })))
-            .expect(1)
+            .expect(2)
+            .mount(&forgejo)
+            .await;
+        let policy_read = AtomicBool::new(false);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
+            .respond_with(move |_: &MockRequest| {
+                if policy_read.swap(true, Ordering::SeqCst) && switch_to_webhook {
+                    ResponseTemplate::new(200)
+                        .set_body_string("automatic_review:\n  forgejo_trigger: webhook\n")
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            })
+            .expect(2)
             .mount(&forgejo)
             .await;
 
@@ -964,6 +1603,10 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let jobs = recorder.jobs();
+        if switch_to_webhook {
+            assert!(jobs.is_empty());
+            return;
+        }
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].owner, "o");
         assert_eq!(jobs[0].repo, "r");
@@ -992,7 +1635,7 @@ mod tests {
                 "head": {"ref": "topic", "sha": "deadbeef"},
                 "base": {"ref": "main", "sha": "cafef00d"}
             })))
-            .expect(1)
+            .expect(2)
             .mount(&forgejo)
             .await;
 
