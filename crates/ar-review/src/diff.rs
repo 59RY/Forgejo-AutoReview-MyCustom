@@ -31,7 +31,11 @@ const EXCERPT_CONTEXT_LINES: u32 = 5;
 /// replaced a removed one. The cap keeps a large one-sided change
 /// block (a whole new or deleted file) from swallowing the
 /// excerpt, and with it the finding's chance of fitting the
-/// verifier's budget.
+/// verifier's budget. It also bounds how far the recovery scan
+/// travels across same-side lines without reaching an opposite
+/// one, so a lone opposite line beyond a lopsided block (one line
+/// replaced by thousands, or the reverse) cannot drag the whole
+/// block into the excerpt either.
 const MAX_RECOVERED_OPPOSITE_LINES: usize = 20;
 
 /// The line numbers one `@@` hunk of a file section starts at.
@@ -299,7 +303,9 @@ fn parse_range_start(token: &str) -> Option<u32> {
 /// deletion block (a new or deleted file) earns no extension, and
 /// the recovered opposite-side lines are capped at
 /// [`MAX_RECOVERED_OPPOSITE_LINES`] per direction, nearest the
-/// window first.
+/// window first. The scan towards them stops after passing that
+/// many same-side lines without reaching an opposite one, so the
+/// distance to a recovered line is bounded as well as its count.
 fn select_hunk_lines(
     hunk: &Hunk,
     old_side: bool,
@@ -345,13 +351,17 @@ fn select_hunk_lines(
 /// starts in, recovering lines of the side opposite the citation.
 /// Returns `start` unchanged when the span does not start on a
 /// change line, or when no opposite-side line adjoins the span
-/// through the block.
+/// through the block. The scan gives up after passing
+/// [`MAX_RECOVERED_OPPOSITE_LINES`] same-side lines without
+/// reaching an opposite one, so an opposite line stranded beyond
+/// a lopsided block does not pull the whole block in with it.
 fn extend_span_backwards(body: &[&str], start: usize, old_side: bool) -> usize {
     if !body.get(start).is_some_and(|line| is_change_line(line)) {
         return start;
     }
     let mut extended = start;
     let mut recovered: usize = 0;
+    let mut same_side_run: usize = 0;
     let mut index = start;
     while index > 0 {
         let Some(line) = body.get(index.saturating_sub(1)) else {
@@ -364,9 +374,18 @@ fn extend_span_backwards(body: &[&str], start: usize, old_side: bool) -> usize {
         if is_opposite_line(line, old_side) {
             recovered = recovered.saturating_add(1);
             extended = index;
+            same_side_run = 0;
             if recovered >= MAX_RECOVERED_OPPOSITE_LINES {
                 break;
             }
+        } else if is_same_side_line(line, old_side) {
+            same_side_run = same_side_run.saturating_add(1);
+            if same_side_run > MAX_RECOVERED_OPPOSITE_LINES {
+                break;
+            }
+        } else {
+            // A `\` marker line: traversed, counted for
+            // neither side.
         }
     }
     extended
@@ -380,6 +399,7 @@ fn extend_span_forwards(body: &[&str], last: usize, old_side: bool) -> usize {
     }
     let mut extended = last;
     let mut recovered: usize = 0;
+    let mut same_side_run: usize = 0;
     let mut index = last;
     while let Some(line) = body.get(index.saturating_add(1)) {
         if !is_change_line(line) {
@@ -389,9 +409,18 @@ fn extend_span_forwards(body: &[&str], last: usize, old_side: bool) -> usize {
         if is_opposite_line(line, old_side) {
             recovered = recovered.saturating_add(1);
             extended = index;
+            same_side_run = 0;
             if recovered >= MAX_RECOVERED_OPPOSITE_LINES {
                 break;
             }
+        } else if is_same_side_line(line, old_side) {
+            same_side_run = same_side_run.saturating_add(1);
+            if same_side_run > MAX_RECOVERED_OPPOSITE_LINES {
+                break;
+            }
+        } else {
+            // A `\` marker line: traversed, counted for
+            // neither side.
         }
     }
     extended
@@ -406,6 +435,19 @@ fn is_opposite_line(line: &str, old_side: bool) -> bool {
         line.starts_with('+')
     } else {
         line.starts_with('-')
+    }
+}
+
+/// Whether a hunk body line sits on the citation's own side: a
+/// removed line for an old-side citation, an added line for a
+/// new-side one. `\` marker lines count for neither side, so the
+/// recovery scan passes them without spending any of its
+/// same-side distance on them.
+fn is_same_side_line(line: &str, old_side: bool) -> bool {
+    if old_side {
+        line.starts_with('-')
+    } else {
+        line.starts_with('+')
     }
 }
 
@@ -888,6 +930,65 @@ diff --git a/b b/b
         assert!(excerpt.contains("+new20\n"));
         assert!(!excerpt.contains("+new21\n"));
         assert!(!excerpt.contains("+new30\n"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_does_not_drag_in_a_lopsided_addition_block() {
+        // Regression: one removed line replaced by a huge added
+        // block. The recovery cap limits how many removed lines
+        // an excerpt recovers, but the scan that reaches them
+        // must also stop: citing a line deep in the block must
+        // not travel back across hundreds of added lines to the
+        // single removed line, or the excerpt balloons past the
+        // verifier's budget and the finding stays unverified.
+        let excerpt = excerpt_for_cited_lines(
+            &sized_replacement_block_diff(1, 2000),
+            "a",
+            false,
+            1000,
+            None,
+        )
+        .expect("new line 1000 is an added line of the hunk");
+        assert!(excerpt.contains("+new1000\n"));
+        assert!(!excerpt.contains("-old1\n"));
+        assert!(!excerpt.contains("+new100\n"));
+        assert!(
+            excerpt.lines().count() <= 32,
+            "the excerpt ballooned to {} lines",
+            excerpt.lines().count()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_does_not_drag_in_a_lopsided_removal_block() {
+        // The mirror image: a huge removed block replaced by one
+        // added line (the "moved to module X" refactor). Citing
+        // a removed line deep in the block must not scan forward
+        // across the whole block to recover that one added line.
+        let excerpt = excerpt_for_cited_lines(
+            &sized_replacement_block_diff(2000, 1),
+            "a",
+            true,
+            1000,
+            None,
+        )
+        .expect("old line 1000 is a removed line of the hunk");
+        assert!(excerpt.contains("-old1000\n"));
+        assert!(!excerpt.contains("+new1\n"));
+        assert!(!excerpt.contains("-old100\n"));
+        assert!(
+            excerpt.lines().count() <= 32,
+            "the excerpt ballooned to {} lines",
+            excerpt.lines().count()
+        );
     }
 
     #[test]
