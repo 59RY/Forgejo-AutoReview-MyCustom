@@ -1,18 +1,24 @@
 //! Second-pass verification of LLM review findings.
 //!
-//! Calls the cheap-tier model with the diff + the candidate findings
-//! and asks for per-finding "keep / drop" verdicts. Drops any finding
-//! the verifier doesn't corroborate. Falls open (returns the input
-//! unchanged) when the cheap tier isn't configured or the verifier's
-//! response is malformed — verifier failures shouldn't drop real
-//! findings.
+//! Calls the cheap-tier model with the candidate findings and the
+//! diff material covering their cited lines — the whole diff when
+//! it fits the cheap-tier budget, otherwise a per-finding excerpt
+//! of the hunks around the cited lines — and asks for per-finding
+//! "keep / drop" verdicts. Drops any finding the verifier doesn't
+//! corroborate. Falls open (returns the input unchanged) when the
+//! cheap tier isn't configured or the verifier's response is
+//! malformed — verifier failures shouldn't drop real findings. A
+//! finding whose cited lines are not in the material the verifier
+//! was shown is likewise never dropped, and a keep verdict for it
+//! does not corroborate it: the verifier cannot judge material it
+//! was never shown.
 
-use crate::diff::{cap_for_prompt, CHEAP_TIER_DIFF_CAP};
+use crate::diff::{excerpt_for_cited_lines, CHEAP_TIER_DIFF_CAP};
 use crate::error::ReviewError;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{
-    validate_verification_output, verification_schema, verification_system_prompt, ReviewFinding,
-    ReviewOutput, ReviewSeverity, VerificationVerdict,
+    validate_verification_output, verification_schema, verification_system_prompt, FindingSide,
+    ReviewFinding, ReviewOutput, ReviewSeverity, VerificationVerdict,
 };
 use core::fmt::Write as _;
 use std::collections::HashSet;
@@ -40,6 +46,28 @@ impl Verification {
             .collect();
         Self { output, uncertain }
     }
+}
+
+/// The diff material the verifier's prompt presents.
+#[derive(Clone, Copy)]
+enum DiffMaterial<'diff> {
+    /// Per-finding excerpts, for diffs too large to show whole.
+    Excerpts(&'diff [Option<String>]),
+    /// The whole diff, shown when it fits the cheap-tier budget.
+    Whole(&'diff str),
+}
+
+/// The diff material computed for one verification run.
+struct PreparedDiff {
+    /// Whether any excerpt was dropped for exceeding the budget.
+    budget_exhausted: bool,
+    /// Findings whose cited material the shown diff material covers.
+    covered: HashSet<usize>,
+    /// Per-finding excerpts; on the whole-diff path only their
+    /// presence (coverage) is used, not their text.
+    excerpts: Vec<Option<String>>,
+    /// Whether the whole diff fits the budget and is shown as-is.
+    whole_diff: bool,
 }
 
 /// Run the verifier over `output.findings` against the diff that
@@ -82,7 +110,37 @@ pub(super) async fn verify_with_evidence(
         return Verification::unavailable(output);
     }
 
-    let prompt = render_user_prompt(&output, diff);
+    let prepared = prepare_diff(&output, diff);
+    tracing::info!(
+        covered = prepared.covered.len(),
+        uncovered = output.findings.len().saturating_sub(prepared.covered.len()),
+        budget_exhausted = prepared.budget_exhausted,
+        whole_diff = prepared.whole_diff,
+        "verifier diff material prepared"
+    );
+    if prepared.covered.is_empty() {
+        // No finding has any diff material to be judged against;
+        // skip the call and fail open entirely.
+        return Verification::unavailable(output);
+    }
+
+    let material = if prepared.whole_diff {
+        DiffMaterial::Whole(diff)
+    } else {
+        DiffMaterial::Excerpts(&prepared.excerpts)
+    };
+    let prompt = render_user_prompt(&output, material);
+    let Some(verdicts) = call_verifier(router, prompt).await else {
+        return Verification::unavailable(output);
+    };
+
+    apply_verdicts(output, &verdicts, &prepared.covered)
+}
+
+/// Ask the cheap tier for verdicts on the rendered prompt. Returns
+/// `None` — fail open, keep every finding — when the call fails or
+/// its output does not validate.
+async fn call_verifier(router: &Router, prompt: String) -> Option<Vec<VerificationVerdict>> {
     let req = CompleteRequest {
         system: Some(verification_system_prompt().to_owned()),
         messages: vec![Message::user(prompt)],
@@ -99,31 +157,103 @@ pub(super) async fn verify_with_evidence(
         Ok(response) => response,
         Err(err) => {
             tracing::warn!(error = %err, "verifier LLM call failed; keeping all findings");
-            return Verification::unavailable(output);
+            return None;
         }
     };
-    let verdicts = match validate_verification_output(&resp.content) {
-        Ok(parsed) => parsed,
+    match validate_verification_output(&resp.content) {
+        Ok(parsed) => Some(parsed.verdicts),
         Err(err) => {
             tracing::warn!(error = %err, "verifier output failed validation; keeping all findings");
-            return Verification::unavailable(output);
+            None
         }
-    };
-
-    apply_verdicts(output, &verdicts.verdicts)
+    }
 }
 
-/// Drop contradicted findings and mark those without a verdict as uncertain.
-fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Verification {
+/// Compute the diff material for a verification run.
+///
+/// The excerpt machinery runs on both paths: on the whole-diff
+/// path the excerpts themselves are not shown, but their presence
+/// decides which findings count as covered — a finding whose cited
+/// lines are not in the diff is corroborated by no verdict.
+fn prepare_diff(output: &ReviewOutput, diff: &str) -> PreparedDiff {
+    // A diff that fits the budget goes to the verifier whole, as
+    // it did before per-finding excerpts existed: the verifier's
+    // judgement relies on context beyond a finding's cited lines.
+    let whole_diff = diff.len() <= CHEAP_TIER_DIFF_CAP;
+    let (excerpts, budget_exhausted) = build_excerpts(output, diff, !whole_diff);
+    let covered = excerpts
+        .iter()
+        .enumerate()
+        .filter(|pair| pair.1.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    PreparedDiff {
+        budget_exhausted,
+        covered,
+        excerpts,
+        whole_diff,
+    }
+}
+
+/// Excerpt, per finding, the diff material covering its cited
+/// lines. With `bounded`, the excerpts are bounded in total by the
+/// cheap-tier diff budget: a finding whose excerpt would exceed
+/// the remaining budget is left uncovered — and therefore
+/// fail-open — instead of crowding out the findings after it with
+/// material that stops mid-hunk. Without `bounded` (the whole-diff
+/// path, where coverage is all this is used for), every finding
+/// with material in the diff counts as covered. Also reports
+/// whether any excerpt was dropped for budget reasons.
+fn build_excerpts(output: &ReviewOutput, diff: &str, bounded: bool) -> (Vec<Option<String>>, bool) {
+    let mut remaining = CHEAP_TIER_DIFF_CAP;
+    let mut budget_exhausted = false;
+    let mut excerpts = Vec::with_capacity(output.findings.len());
+    for finding in &output.findings {
+        let found = excerpt_for_cited_lines(
+            diff,
+            &finding.path,
+            finding.side == FindingSide::Old,
+            finding.line_start,
+            finding.line_end,
+        );
+        let excerpt = match found {
+            Some(text) if bounded && text.len() > remaining => {
+                budget_exhausted = true;
+                None
+            }
+            other => other,
+        };
+        if bounded {
+            if let Some(text) = excerpt.as_deref() {
+                remaining = remaining.saturating_sub(text.len());
+            }
+        }
+        excerpts.push(excerpt);
+    }
+    (excerpts, budget_exhausted)
+}
+
+/// Drop contradicted findings and mark those without a verdict as
+/// uncertain. A verdict only counts for a finding in `covered` —
+/// one whose cited lines were actually part of the material in the
+/// verifier's prompt. A drop for any other finding is ignored, and
+/// a keep for one does not corroborate it either: the finding is
+/// retained and, for errors, reported as uncertain, exactly like a
+/// finding with no verdict.
+fn apply_verdicts(
+    output: ReviewOutput,
+    verdicts: &[VerificationVerdict],
+    covered: &HashSet<usize>,
+) -> Verification {
     let dropped_indices: HashSet<usize> = verdicts
         .iter()
-        .filter(|verdict| !verdict.keep)
+        .filter(|verdict| !verdict.keep && covered.contains(&verdict.finding_index))
         .map(|verdict| verdict.finding_index)
         .collect();
 
     let kept_indices: HashSet<_> = verdicts
         .iter()
-        .filter(|verdict| verdict.keep)
+        .filter(|verdict| verdict.keep && covered.contains(&verdict.finding_index))
         .map(|verdict| verdict.finding_index)
         .collect();
     let mut uncertain = Vec::new();
@@ -160,10 +290,15 @@ fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Ver
     }
 }
 
-/// Render the verifier's user prompt: numbered findings, then the capped diff.
-fn render_user_prompt(output: &ReviewOutput, diff: &str) -> String {
-    let capped = cap_for_prompt(diff, CHEAP_TIER_DIFF_CAP, "[diff truncated for verifier]");
-    let mut out = String::with_capacity(capped.len().saturating_add(1024));
+/// Render the verifier's user prompt: numbered findings, then the
+/// diff material — the whole diff when it fits the budget (the
+/// rendering used before per-finding excerpts existed), otherwise
+/// the excerpt for each finding, labelled by finding index.
+fn render_user_prompt(output: &ReviewOutput, material: DiffMaterial<'_>) -> String {
+    let mut out = String::with_capacity(match material {
+        DiffMaterial::Whole(diff) => diff.len().saturating_add(1024),
+        DiffMaterial::Excerpts(_) => 1024,
+    });
     out.push_str("Findings to verify:\n");
     for (index, finding) in output.findings.iter().enumerate() {
         #[expect(
@@ -181,12 +316,45 @@ fn render_user_prompt(output: &ReviewOutput, diff: &str) -> String {
             finding.severity, finding.path, finding.line_start, finding.side, finding.message
         );
     }
-    out.push_str("\nUnified diff:\n```diff\n");
-    out.push_str(&capped);
-    if !capped.ends_with('\n') {
-        out.push('\n');
+    match material {
+        DiffMaterial::Whole(diff) => {
+            out.push_str("\nUnified diff:\n```diff\n");
+            out.push_str(diff);
+            if !diff.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(
+                "```\n\nFor each finding above, decide whether the diff corroborates it.\n",
+            );
+        }
+        DiffMaterial::Excerpts(excerpts) => {
+            out.push_str("\nDiff excerpts (the hunks around each finding's cited lines):\n");
+            for (index, excerpt) in excerpts.iter().enumerate() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write for String never returns Err, so there is no error to handle"
+                )]
+                let _ = writeln!(
+                    out,
+                    "\nFor finding {index}:{}",
+                    if excerpt.is_some() {
+                        ""
+                    } else {
+                        " (no diff excerpt available)"
+                    }
+                );
+                if let Some(text) = excerpt.as_deref() {
+                    out.push_str("```diff\n");
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("```\n");
+                }
+            }
+            out.push_str("\nFor each finding above, decide whether the diff corroborates it.\n");
+        }
     }
-    out.push_str("```\n\nFor each finding above, decide whether the diff corroborates it.\n");
     out
 }
 
@@ -214,6 +382,41 @@ mod tests {
                 output_tokens: 0,
             })
         }
+    }
+
+    struct CapturingProvider {
+        prompt: Arc<Mutex<Option<String>>>,
+        response: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for CapturingProvider {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
+        )]
+        async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, LlmError> {
+            if let Some(message) = req.messages.first() {
+                *self.prompt.lock().unwrap() = Some(message.content.clone());
+            }
+            Ok(CompleteResponse {
+                content: self.response.lock().unwrap().take().unwrap_or_default(),
+                input_tokens: 0,
+                output_tokens: 0,
+            })
+        }
+    }
+
+    /// A small real diff whose file sections cover `f0.rs`..`f3.rs`
+    /// on the new side (line 0 = the file header, lines 1–3 = the hunk).
+    fn test_diff() -> String {
+        concat!(
+            "diff --git a/f0.rs b/f0.rs\n--- a/f0.rs\n+++ b/f0.rs\n@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n",
+            "diff --git a/f1.rs b/f1.rs\n--- a/f1.rs\n+++ b/f1.rs\n@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n",
+            "diff --git a/f2.rs b/f2.rs\n--- a/f2.rs\n+++ b/f2.rs\n@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n",
+            "diff --git a/f3.rs b/f3.rs\n--- a/f3.rs\n+++ b/f3.rs\n@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n",
+        )
+        .to_owned()
     }
 
     fn finding(i: u32) -> ReviewFinding {
@@ -284,7 +487,9 @@ mod tests {
         }"#;
         let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
         let router = Router::new().with(ModelTier::Cheap, provider);
-        let result = verify_findings(&router, out(2), "diff").await.expect("ok");
+        let result = verify_findings(&router, out(2), &test_diff())
+            .await
+            .expect("ok");
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].path, "f1.rs");
     }
@@ -297,7 +502,9 @@ mod tests {
     async fn keeps_all_findings_on_malformed_verifier_output() {
         let provider = Arc::new(CannedProvider(Mutex::new(Some("not json".into()))));
         let router = Router::new().with(ModelTier::Cheap, provider);
-        let result = verify_findings(&router, out(2), "diff").await.expect("ok");
+        let result = verify_findings(&router, out(2), &test_diff())
+            .await
+            .expect("ok");
         // Fail-open: real findings preserved.
         assert_eq!(result.findings.len(), 2);
     }
@@ -312,7 +519,9 @@ mod tests {
         let json = r#"{"verdicts":[{"finding_index": 0, "keep": false}]}"#;
         let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
         let router = Router::new().with(ModelTier::Cheap, provider);
-        let result = verify_findings(&router, out(3), "diff").await.expect("ok");
+        let result = verify_findings(&router, out(3), &test_diff())
+            .await
+            .expect("ok");
         // Finding 0 dropped; 1 and 2 kept.
         assert_eq!(result.findings.len(), 2);
         let names: Vec<&str> = result
@@ -340,7 +549,9 @@ mod tests {
         input.findings[1].title = "Slow loop".into();
         input.findings[1].category = ar_prompts::FindingCategory::Performance;
         let expected = input.findings[1].clone();
-        let result = verify_findings(&router, input, "diff").await.expect("ok");
+        let result = verify_findings(&router, input, &test_diff())
+            .await
+            .expect("ok");
         assert_eq!(result.findings, vec![expected]);
     }
 
@@ -357,9 +568,261 @@ mod tests {
         input.summary = "important summary".into();
         input.walkthrough = "walkthrough text".into();
         input.mermaid = "graph TD".into();
-        let result = verify_findings(&router, input, "diff").await.expect("ok");
+        let result = verify_findings(&router, input, &test_diff())
+            .await
+            .expect("ok");
         assert_eq!(result.summary, "important summary");
         assert_eq!(result.walkthrough, "walkthrough text");
         assert_eq!(result.mermaid, "graph TD");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
+    )]
+    async fn excerpt_reaches_a_finding_in_a_file_past_the_old_diff_cap() {
+        // A leading file far beyond the old 40 KiB flat cap, then a
+        // small trailing file. The old prompt rendering truncated the
+        // diff at 40 KiB, so the trailing file never reached the
+        // verifier and its findings were dropped as uncorroborated.
+        let mut diff = String::from(
+            "diff --git a/big.rs b/big.rs\n--- a/big.rs\n+++ b/big.rs\n@@ -1,1 +1,6001 @@\n first\n",
+        );
+        diff.push_str(&"+filler\n".repeat(6000));
+        diff.push_str(
+            "diff --git a/tail.rs b/tail.rs\n--- a/tail.rs\n+++ b/tail.rs\n@@ -1,1 +1,2 @@\n ctx\n+let tail_marker = true;\n",
+        );
+        let mut input = out(1);
+        input.findings[0].path = "tail.rs".into();
+        input.findings[0].line_start = 2;
+        let prompt_log = Arc::new(Mutex::new(None));
+        let provider = Arc::new(CapturingProvider {
+            prompt: Arc::clone(&prompt_log),
+            response: Mutex::new(Some(
+                r#"{"verdicts":[{"finding_index": 0, "keep": true}]}"#.into(),
+            )),
+        });
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, input, &diff).await.expect("ok");
+        assert_eq!(result.findings.len(), 1);
+        let prompt = prompt_log
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the verifier should have been called");
+        assert!(
+            prompt.contains("tail_marker"),
+            "the trailing file's hunk must reach the verifier prompt"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    async fn finding_absent_from_the_diff_survives_a_drop_verdict() {
+        // The verifier can only contradict material it was shown. A
+        // finding whose file is not in the diff at all must fail open,
+        // even when the verifier answers keep: false for it.
+        let mut input = out(1);
+        input.findings[0].path = "ghost.rs".into();
+        let json = r#"{"verdicts":[{"finding_index": 0, "keep": false}]}"#;
+        let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, input, &test_diff())
+            .await
+            .expect("ok");
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].path, "ghost.rs");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
+    )]
+    async fn small_diff_is_sent_to_the_verifier_whole() {
+        // Regression: when the whole diff fits the cheap-tier
+        // budget, the verifier must see all of it, not only the
+        // per-finding excerpts — material far from a cited line
+        // (here, a second hunk of the same file) can corroborate or
+        // contradict a finding, and the excerpt path trims it away.
+        let diff = concat!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n",
+            "@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n",
+            "@@ -100,3 +100,3 @@\n ctx\n-old\n+distant_marker\n three\n",
+        );
+        let mut input = out(1);
+        input.findings[0].path = "a.rs".into();
+        input.findings[0].line_start = 2;
+        let prompt_log = Arc::new(Mutex::new(None));
+        let provider = Arc::new(CapturingProvider {
+            prompt: Arc::clone(&prompt_log),
+            response: Mutex::new(Some(
+                r#"{"verdicts":[{"finding_index": 0, "keep": true}]}"#.into(),
+            )),
+        });
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, input, diff).await.expect("ok");
+        assert_eq!(result.findings.len(), 1);
+        let prompt = prompt_log
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the verifier should have been called");
+        assert!(
+            prompt.contains("distant_marker"),
+            "a diff that fits the budget must reach the verifier whole"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
+    )]
+    async fn verifier_is_not_called_when_no_finding_is_covered() {
+        // Pins the fail-open shortcut: when no finding has any diff
+        // material, the verifier call is skipped entirely rather
+        // than asking the model to judge findings it cannot see.
+        let mut input = out(1);
+        input.findings[0].path = "ghost.rs".into();
+        let prompt_log = Arc::new(Mutex::new(None));
+        let provider = Arc::new(CapturingProvider {
+            prompt: Arc::clone(&prompt_log),
+            response: Mutex::new(Some(
+                r#"{"verdicts":[{"finding_index": 0, "keep": false}]}"#.into(),
+            )),
+        });
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, input, &test_diff())
+            .await
+            .expect("ok");
+        assert_eq!(result.findings.len(), 1);
+        assert!(prompt_log.lock().unwrap().is_none());
+    }
+
+    /// One file section of `lines` context lines, each 25 bytes, so
+    /// excerpt sizes are easy to reason about against the budget.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String never returns Err, so there is no error to handle"
+    )]
+    fn context_file(path: &str, lines: u32) -> String {
+        use core::fmt::Write as _;
+        let mut out =
+            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{lines} +1,{lines} @@\n");
+        for n in 1..=lines {
+            let _ = writeln!(out, " context {n:04} xxxxxxxxxx");
+        }
+        out
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    async fn excerpt_budget_exhaustion_leaves_later_findings_uncovered() {
+        // The diff is past the budget, so the excerpt path runs.
+        // The first finding's excerpt (~32.6 KiB) fits; the second
+        // finding's (~20 KiB) does not fit what remains, so that
+        // finding is uncovered: its drop verdict must not apply.
+        let diff = format!(
+            "{}{}",
+            context_file("a.rs", 1300),
+            context_file("b.rs", 800)
+        );
+        let mut input = out(2);
+        input.findings[0].path = "a.rs".into();
+        input.findings[0].line_start = 1;
+        input.findings[0].line_end = Some(1300);
+        input.findings[1].path = "b.rs".into();
+        input.findings[1].line_start = 1;
+        input.findings[1].line_end = Some(800);
+        let json = r#"{"verdicts":[{"finding_index": 0, "keep": false},{"finding_index": 1, "keep": false}]}"#;
+        let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, input, &diff).await.expect("ok");
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].path, "b.rs");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    async fn uncovered_error_with_a_keep_verdict_is_marked_uncertain() {
+        // Regression: a keep verdict only corroborates a finding
+        // the verifier was actually shown. An Error whose file is
+        // absent from the diff must stay uncertain even when the
+        // verifier answers keep: true for it — it was told no
+        // excerpt was available, so its keep is not corroboration.
+        // (Finding 0 is covered, so the verifier call happens.)
+        let mut input = out(2);
+        input.findings[1].path = "ghost.rs".into();
+        input.findings[1].severity = ReviewSeverity::Error;
+        let json = r#"{"verdicts":[{"finding_index": 0, "keep": true},{"finding_index": 1, "keep": true}]}"#;
+        let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let verification = verify_with_evidence(&router, input, &test_diff()).await;
+        assert_eq!(verification.output.findings.len(), 2);
+        assert_eq!(verification.uncertain.len(), 1);
+        assert_eq!(verification.uncertain[0].path, "ghost.rs");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
+    )]
+    async fn uncovered_error_is_kept_and_marked_uncertain() {
+        // Same fail-open rule as above, through the evidence path: an
+        // Error the verifier could not see is retained and reported
+        // as uncertain instead of being silently dropped.
+        let mut input = out(1);
+        input.findings[0].path = "ghost.rs".into();
+        input.findings[0].severity = ReviewSeverity::Error;
+        let json = r#"{"verdicts":[{"finding_index": 0, "keep": false}]}"#;
+        let provider = Arc::new(CannedProvider(Mutex::new(Some(json.into()))));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let verification = verify_with_evidence(&router, input, &test_diff()).await;
+        assert_eq!(verification.output.findings.len(), 1);
+        assert_eq!(verification.uncertain.len(), 1);
     }
 }
