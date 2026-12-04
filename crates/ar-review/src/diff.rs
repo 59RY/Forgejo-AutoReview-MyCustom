@@ -25,6 +25,15 @@ pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
 /// an excerpt keeps from a selected hunk.
 const EXCERPT_CONTEXT_LINES: u32 = 5;
 
+/// Most lines of the side opposite a citation that an excerpt may
+/// recover in one direction, on top of the context window: the
+/// removed lines an added line replaced, or the added lines that
+/// replaced a removed one. The cap keeps a large one-sided change
+/// block (a whole new or deleted file) from swallowing the
+/// excerpt, and with it the finding's chance of fitting the
+/// verifier's budget.
+const MAX_RECOVERED_OPPOSITE_LINES: usize = 20;
+
 /// The line numbers one `@@` hunk of a file section starts at.
 struct HunkRange {
     /// First line of the hunk in the new file.
@@ -143,9 +152,10 @@ pub fn cap_diff(diff: &str, max_bytes: usize) -> String {
 /// side (`old_side` selects the pre-change file) reaches the range
 /// `line_start..=line_end`, with hunk bodies trimmed to
 /// [`EXCERPT_CONTEXT_LINES`] lines of context around the cited
-/// range — except that a change block the trim cuts into is kept
-/// whole, so a cited line never loses the lines it replaced (or
-/// that replaced it). A `line_start` of zero cites a rename or mode change, so
+/// range — except that the trim also recovers up to
+/// [`MAX_RECOVERED_OPPOSITE_LINES`] lines of the opposite side
+/// next to the cited range, so a cited line does not lose the
+/// lines it replaced (or that replaced it). A `line_start` of zero cites a rename or mode change, so
 /// the file header alone is the material. Returns `None` when the
 /// diff holds no material covering the cited lines; callers must
 /// treat such a finding as unverifiable, never as contradicted.
@@ -279,12 +289,17 @@ fn parse_range_start(token: &str) -> Option<u32> {
 /// actually covers a cited line.
 ///
 /// The widened window is measured on the cited side only, so it
-/// can stop in the middle of the change block a cited line belongs
-/// to — an added line deep in a block would lose the removed lines
-/// it replaced, which are often the finding's whole subject. When
-/// an edge of the span falls inside a change block, the span is
-/// therefore extended over the rest of that block, in both
-/// directions.
+/// can stop short of the lines on the other side of the change —
+/// an added line deep in a block would lose the removed lines it
+/// replaced, which are often the finding's whole subject. When an
+/// edge of the span falls inside a change block, the span is
+/// therefore extended across the block, but only as far as lines
+/// of the opposite side justify: same-side lines beyond the window
+/// never extend the span on their own, so a pure addition or
+/// deletion block (a new or deleted file) earns no extension, and
+/// the recovered opposite-side lines are capped at
+/// [`MAX_RECOVERED_OPPOSITE_LINES`] per direction, nearest the
+/// window first.
 fn select_hunk_lines(
     hunk: &Hunk,
     old_side: bool,
@@ -320,37 +335,78 @@ fn select_hunk_lines(
         }
     }
     first.map(|start| {
-        let mut span_first = start;
-        let mut span_last = last;
-        if hunk
-            .body
-            .get(span_first)
-            .is_some_and(|line| is_change_line(line))
-        {
-            while span_first > 0
-                && hunk
-                    .body
-                    .get(span_first.saturating_sub(1))
-                    .is_some_and(|line| is_change_line(line))
-            {
-                span_first = span_first.saturating_sub(1);
-            }
-        }
-        if hunk
-            .body
-            .get(span_last)
-            .is_some_and(|line| is_change_line(line))
-        {
-            while hunk
-                .body
-                .get(span_last.saturating_add(1))
-                .is_some_and(|line| is_change_line(line))
-            {
-                span_last = span_last.saturating_add(1);
-            }
-        }
+        let span_first = extend_span_backwards(&hunk.body, start, old_side);
+        let span_last = extend_span_forwards(&hunk.body, last, old_side);
         (span_first, span_last, covers)
     })
+}
+
+/// Extend a span's first index backwards over the change block it
+/// starts in, recovering lines of the side opposite the citation.
+/// Returns `start` unchanged when the span does not start on a
+/// change line, or when no opposite-side line adjoins the span
+/// through the block.
+fn extend_span_backwards(body: &[&str], start: usize, old_side: bool) -> usize {
+    if !body.get(start).is_some_and(|line| is_change_line(line)) {
+        return start;
+    }
+    let mut extended = start;
+    let mut recovered: usize = 0;
+    let mut index = start;
+    while index > 0 {
+        let Some(line) = body.get(index.saturating_sub(1)) else {
+            break;
+        };
+        if !is_change_line(line) {
+            break;
+        }
+        index = index.saturating_sub(1);
+        if is_opposite_line(line, old_side) {
+            recovered = recovered.saturating_add(1);
+            extended = index;
+            if recovered >= MAX_RECOVERED_OPPOSITE_LINES {
+                break;
+            }
+        }
+    }
+    extended
+}
+
+/// Extend a span's last index forwards over the change block it
+/// ends in; the mirror of [`extend_span_backwards`].
+fn extend_span_forwards(body: &[&str], last: usize, old_side: bool) -> usize {
+    if !body.get(last).is_some_and(|line| is_change_line(line)) {
+        return last;
+    }
+    let mut extended = last;
+    let mut recovered: usize = 0;
+    let mut index = last;
+    while let Some(line) = body.get(index.saturating_add(1)) {
+        if !is_change_line(line) {
+            break;
+        }
+        index = index.saturating_add(1);
+        if is_opposite_line(line, old_side) {
+            recovered = recovered.saturating_add(1);
+            extended = index;
+            if recovered >= MAX_RECOVERED_OPPOSITE_LINES {
+                break;
+            }
+        }
+    }
+    extended
+}
+
+/// Whether a hunk body line sits on the side opposite the
+/// citation: an added line for an old-side citation, a removed
+/// line for a new-side one. `\` marker lines annotate a line of
+/// either side and count for neither.
+fn is_opposite_line(line: &str, old_side: bool) -> bool {
+    if old_side {
+        line.starts_with('+')
+    } else {
+        line.starts_with('-')
+    }
 }
 
 /// Whether a hunk body line belongs to a change block: a removed
@@ -698,24 +754,29 @@ diff --git a/b b/b
 
     /// A hunk that replaces twenty lines with twenty new ones.
     fn replacement_block_diff() -> String {
+        sized_replacement_block_diff(20, 20)
+    }
+
+    /// A hunk that replaces `old_lines` lines with `new_lines`
+    /// ones, as one change block.
+    fn sized_replacement_block_diff(old_lines: u32, new_lines: u32) -> String {
         use core::fmt::Write as _;
-        const BLOCK_LINES: u32 = 20;
         let mut body = String::new();
-        for n in 1..=BLOCK_LINES {
+        for n in 1..=old_lines {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "fmt::Write for String never returns Err, so there is no error to handle"
             )]
             let _ = writeln!(body, "-old{n}");
         }
-        for n in 1..=BLOCK_LINES {
+        for n in 1..=new_lines {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "fmt::Write for String never returns Err, so there is no error to handle"
             )]
             let _ = writeln!(body, "+new{n}");
         }
-        format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,20 +1,20 @@\n{body}")
+        format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,{old_lines} +1,{new_lines} @@\n{body}")
     }
 
     #[test]
@@ -749,6 +810,84 @@ diff --git a/b b/b
         assert!(excerpt.contains("-old10\n"));
         assert!(excerpt.contains("+new1\n"));
         assert!(excerpt.contains("+new20\n"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "the restriction group also enables the opposite unseparated_literal_suffix, so one \
+                  spelling must carry an expectation"
+    )]
+    fn excerpt_for_a_line_deep_in_a_large_new_file_stays_small() {
+        use core::fmt::Write as _;
+        // A new file is a single pure-addition block: there are no
+        // removed lines to recover, so citing a line deep inside
+        // it must not pull the whole file into the excerpt — the
+        // finding would never fit the verifier's budget and would
+        // stay unverified. The excerpt staying small is also what
+        // makes the finding count as covered upstream.
+        let mut body = String::new();
+        for n in 1..=2000_u32 {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String never returns Err, so there is no error to handle"
+            )]
+            let _ = writeln!(body, "+line{n}");
+        }
+        let diff = format!(
+            "diff --git a/new.rs b/new.rs\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2000 @@\n{body}"
+        );
+        let excerpt = excerpt_for_cited_lines(&diff, "new.rs", false, 1000, None)
+            .expect("line 1000 of the new file is in the diff, so the finding is covered");
+        assert!(excerpt.contains("+line1000\n"));
+        assert!(!excerpt.contains("+line100\n"));
+        assert!(!excerpt.contains("+line1900\n"));
+        assert!(
+            excerpt.lines().count() <= 32,
+            "the excerpt ballooned to {} lines",
+            excerpt.lines().count()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_caps_recovered_removed_lines_at_twenty() {
+        // The removed block is longer than the recovery cap:
+        // citing an added line still recovers the twenty removed
+        // lines nearest it, but not the far end of the block.
+        let excerpt =
+            excerpt_for_cited_lines(&sized_replacement_block_diff(30, 20), "a", false, 10, None)
+                .expect("new line 10 is an added line of the hunk");
+        assert!(excerpt.contains("+new10\n"));
+        assert!(excerpt.contains("-old30\n"));
+        assert!(excerpt.contains("-old11\n"));
+        assert!(!excerpt.contains("-old10\n"));
+        assert!(!excerpt.contains("-old1\n"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_caps_recovered_added_lines_at_twenty() {
+        // The mirror image on the old side: the added block is
+        // longer than the recovery cap.
+        let excerpt =
+            excerpt_for_cited_lines(&sized_replacement_block_diff(20, 30), "a", true, 10, None)
+                .expect("old line 10 is a removed line of the hunk");
+        assert!(excerpt.contains("-old10\n"));
+        assert!(excerpt.contains("+new1\n"));
+        assert!(excerpt.contains("+new20\n"));
+        assert!(!excerpt.contains("+new21\n"));
+        assert!(!excerpt.contains("+new30\n"));
     }
 
     #[test]
