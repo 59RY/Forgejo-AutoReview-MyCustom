@@ -520,25 +520,11 @@ impl ChatHandler<'_> {
             .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
             .await?;
         if pr.draft {
-            self.post(
-                ctx,
-                ar_prompts::localized(
-                    "I can't approve while this PR is a draft.",
-                    "ドラフトの間は承認できません。",
-                ),
-            )
-            .await?;
+            self.post(ctx, approval_draft_message()).await?;
             return Ok(());
         }
         if pr.state != "open" {
-            self.post(
-                ctx,
-                ar_prompts::localized(
-                    "I can't approve a closed or merged PR.",
-                    "クローズ／マージ済みの PR は承認できません。",
-                ),
-            )
-            .await?;
+            self.post(ctx, approval_closed_message()).await?;
             return Ok(());
         }
 
@@ -566,15 +552,8 @@ impl ChatHandler<'_> {
         // Nothing to override — just approve (and remember the note).
         if !outstanding.blocked {
             self.remember_correction(&ctx, correction).await?;
-            self.approve(
-                &ctx,
-                &pr.head.sha,
-                ar_prompts::localized(
-                    "Approved \u{2014} there were no outstanding findings to override.",
-                    "承認しました — 未解決の指摘はありませんでした。",
-                ),
-            )
-            .await?;
+            self.approve(&ctx, &pr.head.sha, approval_no_findings_message())
+                .await?;
             return Ok(());
         }
 
@@ -589,18 +568,7 @@ impl ChatHandler<'_> {
 
         // Require a substantive "why" for the override.
         let Some(reason) = self.judge_override_reason(correction).await else {
-            self.post(
-                ctx,
-                ar_prompts::localized(
-                    "To override my outstanding finding(s) I need to record *why*. Please reply explaining why \
-                     the finding(s) are acceptable, and I'll approve and note the reason on the PR so it lands in \
-                     the merge commit.",
-                    "未解決の指摘を上書きするには、理由（*why*）の記録が必要です。\
-                     指摘が許容できる理由を返信してください。承認して、理由を PR に\
-                     記録し、マージコミットに残るようにします。",
-                ),
-            )
-            .await?;
+            self.post(ctx, override_reason_required_message()).await?;
             return Ok(());
         };
 
@@ -1217,11 +1185,17 @@ impl ChatHandler<'_> {
         } else {
             match self.host.get_pull_request(ctx.owner, ctx.repo, ctx.issue_number).await {
                 Ok(pr) if !pr.state.eq_ignore_ascii_case("open") => Route::Closed,
-                Ok(pr) if pr.draft => Route::Automatic("Chat cannot bypass review policy for this draft; automatic review may still run if enabled."),
+                Ok(pr) if pr.draft => Route::Automatic(ar_prompts::localized(
+                    "Chat cannot bypass review policy for this draft; automatic review may still run if enabled.",
+                    "チャットからはこのドラフトのレビューポリシーを回避できません。有効化されていれば、自動レビューが実行される場合があります。",
+                )),
                 Ok(pr) => Route::Direct(Box::new(pr)),
                 Err(error) => {
                     tracing::warn!(%error, pr = ctx.issue_number, "could not resolve PR state for chat re-review");
-                    Route::Automatic("Chat could not verify the PR state; automatic review may still run if enabled.")
+                    Route::Automatic(ar_prompts::localized(
+                        "Chat could not verify the PR state; automatic review may still run if enabled.",
+                        "チャットでは PR の状態を確認できませんでした。有効化されていれば、自動レビューが実行される場合があります。",
+                    ))
                 }
             }
         };
@@ -1376,6 +1350,42 @@ fn help_text() -> &'static str {
 /// The retired-`docstring` reply in the configured output language.
 fn docstring_retired_notice() -> &'static str {
     ar_prompts::localized(DOCSTRING_RETIRED_NOTICE, DOCSTRING_RETIRED_NOTICE_JA)
+}
+
+/// Approval reply when the PR is still a draft.
+fn approval_draft_message() -> &'static str {
+    ar_prompts::localized(
+        "I can't approve while this PR is a draft.",
+        "ドラフトの間は承認できません。",
+    )
+}
+
+/// Approval reply when the PR is closed or merged.
+fn approval_closed_message() -> &'static str {
+    ar_prompts::localized(
+        "I can't approve a closed or merged PR.",
+        "クローズ／マージ済みの PR は承認できません。",
+    )
+}
+
+/// Approval body when there are no outstanding findings to override.
+fn approval_no_findings_message() -> &'static str {
+    ar_prompts::localized(
+        "Approved \u{2014} there were no outstanding findings to override.",
+        "承認しました — 未解決の指摘はありませんでした。",
+    )
+}
+
+/// Reply when an override approval lacks a substantive reason.
+fn override_reason_required_message() -> &'static str {
+    ar_prompts::localized(
+        "To override my outstanding finding(s) I need to record *why*. Please reply explaining why \
+         the finding(s) are acceptable, and I'll approve and note the reason on the PR so it lands in \
+         the merge commit.",
+        "未解決の指摘を上書きするには、理由（*why*）の記録が必要です。\
+         指摘が許容できる理由を返信してください。承認して、理由を PR に\
+         記録し、マージコミットに残るようにします。",
+    )
 }
 
 /// Reply when a non-approver asks to override outstanding findings.
