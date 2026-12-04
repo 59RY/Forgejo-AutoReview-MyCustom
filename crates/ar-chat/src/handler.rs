@@ -1187,14 +1187,14 @@ impl ChatHandler<'_> {
                 Ok(pr) if !pr.state.eq_ignore_ascii_case("open") => Route::Closed,
                 Ok(pr) if pr.draft => Route::Automatic(ar_prompts::localized(
                     "Chat cannot bypass review policy for this draft; automatic review may still run if enabled.",
-                    "チャットからはこのドラフトのレビューポリシーを回避できません。有効化されていれば、自動レビューが実行される場合があります。",
+                    "チャットからはこのドラフトのレビューポリシーを回避できません。有効化されていれば、自動レビューが引き続き実行される場合があります。",
                 )),
                 Ok(pr) => Route::Direct(Box::new(pr)),
                 Err(error) => {
                     tracing::warn!(%error, pr = ctx.issue_number, "could not resolve PR state for chat re-review");
                     Route::Automatic(ar_prompts::localized(
                         "Chat could not verify the PR state; automatic review may still run if enabled.",
-                        "チャットでは PR の状態を確認できませんでした。有効化されていれば、自動レビューが実行される場合があります。",
+                        "チャットでは PR の状態を確認できませんでした。有効化されていれば、自動レビューが引き続き実行される場合があります。",
                     ))
                 }
             }
