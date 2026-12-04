@@ -21,6 +21,28 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 100_000;
 /// 32K-token windows; 40 KiB stays comfortably inside.
 pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
 
+/// Lines of context on either side of a finding's cited range that
+/// an excerpt keeps from a selected hunk.
+const EXCERPT_CONTEXT_LINES: u32 = 5;
+
+/// The line numbers one `@@` hunk of a file section starts at.
+struct HunkRange {
+    /// First line of the hunk in the new file.
+    new_start: u32,
+    /// First line of the hunk in the old file.
+    old_start: u32,
+}
+
+/// One `@@` hunk of a file section.
+struct Hunk<'diff> {
+    /// The hunk's body lines, without the header.
+    body: Vec<&'diff str>,
+    /// The hunk's `@@ ... @@` header line.
+    header: &'diff str,
+    /// The line numbers the hunk starts at.
+    range: HunkRange,
+}
+
 /// Cap `body` at `max_bytes` for inclusion in an LLM prompt.
 ///
 /// When the body fits, returns it unchanged. When it exceeds the
@@ -113,6 +135,196 @@ pub fn cap_diff(diff: &str, max_bytes: usize) -> String {
     }
 
     out
+}
+
+/// Excerpt the part of `diff` that covers one finding's cited lines.
+///
+/// Returns the file header plus every hunk whose range on the cited
+/// side (`old_side` selects the pre-change file) reaches the range
+/// `line_start..=line_end`, with hunk bodies trimmed to
+/// [`EXCERPT_CONTEXT_LINES`] lines of context around the cited
+/// range. A `line_start` of zero cites a rename or mode change, so
+/// the file header alone is the material. Returns `None` when the
+/// diff holds no material covering the cited lines; callers must
+/// treat such a finding as unverifiable, never as contradicted.
+#[must_use = "the excerpt is the only result; dropping it loses the finding's material"]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "the pub(crate) spelling is the one rustfmt and the Rust reference use; the restriction \
+              group also enables the opposite pub_without_shorthand, so one spelling must carry \
+              an expectation"
+)]
+pub(crate) fn excerpt_for_cited_lines(
+    diff: &str,
+    path: &str,
+    old_side: bool,
+    line_start: u32,
+    line_end: Option<u32>,
+) -> Option<String> {
+    let chunk = split_files(diff)
+        .into_iter()
+        .find(|chunk| chunk_cites_path(chunk, path))?;
+    let (header, hunks) = split_hunks(chunk);
+    if line_start == 0 {
+        return Some(header);
+    }
+    let cited_end = line_end.unwrap_or(line_start).max(line_start);
+    let mut out = String::new();
+    let mut covered = false;
+    for hunk in &hunks {
+        let Some((first, last, hunk_covers)) =
+            select_hunk_lines(hunk, old_side, line_start, cited_end)
+        else {
+            continue;
+        };
+        covered |= hunk_covers;
+        if out.is_empty() {
+            out.push_str(&header);
+        }
+        out.push_str(hunk.header);
+        out.push('\n');
+        for line in hunk
+            .body
+            .iter()
+            .skip(first)
+            .take(last.saturating_sub(first).saturating_add(1))
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    covered.then_some(out)
+}
+
+/// Whether a file section belongs to `path`, on either side of it.
+fn chunk_cites_path(chunk: &str, path: &str) -> bool {
+    let mut old_path: Option<&str> = None;
+    let mut new_path: Option<&str> = None;
+    for line in chunk.lines() {
+        if line.starts_with("@@") {
+            break;
+        }
+        if let Some(cited) = line.strip_prefix("--- a/") {
+            old_path = Some(cited);
+        }
+        if let Some(cited) = line.strip_prefix("+++ b/") {
+            new_path = Some(cited);
+        }
+    }
+    if old_path.is_none() && new_path.is_none() {
+        // A pure rename or mode change has no `---`/`+++` lines;
+        // fall back to the paths on the `diff --git` line itself.
+        if let Some(first) = chunk.lines().next() {
+            if let Some(rest) = first.strip_prefix("diff --git a/") {
+                if let Some((old, new)) = rest.rsplit_once(" b/") {
+                    old_path = Some(old);
+                    new_path = Some(new);
+                }
+            }
+        }
+    }
+    old_path == Some(path) || new_path == Some(path)
+}
+
+/// Split a file section into its header (everything before the
+/// first hunk) and its hunks.
+fn split_hunks<'diff>(chunk: &'diff str) -> (String, Vec<Hunk<'diff>>) {
+    let mut header = String::new();
+    let mut hunks: Vec<Hunk<'diff>> = Vec::new();
+    for line in chunk.lines() {
+        if let Some(range) = parse_hunk_header(line) {
+            hunks.push(Hunk {
+                body: Vec::new(),
+                header: line,
+                range,
+            });
+        } else if let Some(current) = hunks.last_mut() {
+            current.body.push(line);
+        } else {
+            header.push_str(line);
+            header.push('\n');
+        }
+    }
+    (header, hunks)
+}
+
+/// Parse an `@@ -old_start,old_len +new_start,new_len @@` header.
+fn parse_hunk_header(line: &str) -> Option<HunkRange> {
+    let after_prefix = line.strip_prefix("@@ -")?;
+    let (old_token, after_old) = after_prefix.split_once(" +")?;
+    let new_token = after_old.split(' ').next()?;
+    Some(HunkRange {
+        new_start: parse_range_start(new_token)?,
+        old_start: parse_range_start(old_token)?,
+    })
+}
+
+/// Parse one `start[,len]` range token and return its start; the
+/// length is validated but not needed by the excerpt logic.
+fn parse_range_start(token: &str) -> Option<u32> {
+    match token.split_once(',') {
+        Some((start, len)) => {
+            len.parse::<u32>().ok()?;
+            start.parse().ok()
+        }
+        None => token.parse().ok(),
+    }
+}
+
+/// Pick the span of a hunk body that covers the cited range on the
+/// chosen side, widened by [`EXCERPT_CONTEXT_LINES`]. Returns the
+/// first/last body indexes to keep and whether the kept span
+/// actually covers a cited line.
+fn select_hunk_lines(
+    hunk: &Hunk,
+    old_side: bool,
+    cited_start: u32,
+    cited_end: u32,
+) -> Option<(usize, usize, bool)> {
+    let wide_start = cited_start.saturating_sub(EXCERPT_CONTEXT_LINES);
+    let wide_end = cited_end.saturating_add(EXCERPT_CONTEXT_LINES);
+    let mut old_line = hunk.range.old_start;
+    let mut new_line = hunk.range.new_start;
+    let mut first: Option<usize> = None;
+    let mut last = 0;
+    let mut covers = false;
+    for (index, line) in hunk.body.iter().enumerate() {
+        let (old_no, new_no) = body_line_numbers(line, old_line, new_line);
+        if old_no.is_some() {
+            old_line = old_line.saturating_add(1);
+        }
+        if new_no.is_some() {
+            new_line = new_line.saturating_add(1);
+        }
+        let relevant = if old_side { old_no } else { new_no };
+        if let Some(number) = relevant {
+            if (wide_start..=wide_end).contains(&number) {
+                if first.is_none() {
+                    first = Some(index);
+                }
+                last = index;
+            }
+            if (cited_start..=cited_end).contains(&number) {
+                covers = true;
+            }
+        }
+    }
+    first.map(|start| (start, last, covers))
+}
+
+/// The old/new line numbers a hunk body line sits on; an added line
+/// has no old number, a removed line no new one, and a `\` marker
+/// line (e.g. "no newline at end of file") neither.
+fn body_line_numbers(line: &str, old_line: u32, new_line: u32) -> (Option<u32>, Option<u32>) {
+    if line.starts_with('+') {
+        (None, Some(new_line))
+    } else if line.starts_with('-') {
+        (Some(old_line), None)
+    } else if line.starts_with('\\') {
+        (None, None)
+    } else {
+        (Some(old_line), Some(new_line))
+    }
 }
 
 /// Longest prefix of `text` that is at most `max_bytes` long and ends on a
@@ -350,5 +562,85 @@ diff --git a/b b/b
         assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         // Cut must land on a char boundary at or before byte 100.
         assert!(out.len() <= 100);
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_reaches_a_file_behind_a_large_leading_file() {
+        let mut diff = String::from(
+            "diff --git a/big.rs b/big.rs\n--- a/big.rs\n+++ b/big.rs\n@@ -1,1 +1,6001 @@\n first\n",
+        );
+        diff.push_str(&"+filler\n".repeat(6000));
+        diff.push_str(
+            "diff --git a/tail.rs b/tail.rs\n--- a/tail.rs\n+++ b/tail.rs\n@@ -1,1 +1,2 @@\n ctx\n+let tail_marker = true;\n",
+        );
+        let excerpt = excerpt_for_cited_lines(&diff, "tail.rs", false, 2, None)
+            .expect("the trailing file's cited line is in the diff");
+        assert!(excerpt.contains("tail_marker"));
+        assert!(!excerpt.contains("filler"));
+    }
+
+    #[test]
+    fn excerpt_is_none_for_a_file_absent_from_the_diff() {
+        let diff = "diff --git a/a b/a\n@@ -1 +1 @@\n+x\n";
+        assert_eq!(
+            excerpt_for_cited_lines(diff, "ghost.rs", false, 1, None),
+            None
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_is_none_when_no_hunk_covers_the_cited_line() {
+        let diff =
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n";
+        // Line 40 is in the file's section but in no hunk.
+        assert_eq!(excerpt_for_cited_lines(diff, "a", false, 40, None), None);
+        let excerpt = excerpt_for_cited_lines(diff, "a", false, 2, None)
+            .expect("line 2 is the added line of the only hunk");
+        assert!(excerpt.contains("+new"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_for_line_zero_is_the_file_header() {
+        // A pure rename has no ---/+++ lines and no hunks; the
+        // header alone is the material for a line-0 finding.
+        let diff = "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs\n";
+        let excerpt = excerpt_for_cited_lines(diff, "new.rs", false, 0, None)
+            .expect("a line-0 finding is covered by the file header");
+        assert!(excerpt.contains("rename to new.rs"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
+    fn excerpt_trims_hunk_lines_far_from_the_cited_line() {
+        use core::fmt::Write as _;
+        const LAST_LINE: u32 = 30;
+        let mut body = String::new();
+        for n in 1..=LAST_LINE {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String never returns Err, so there is no error to handle"
+            )]
+            let _ = writeln!(body, " line{n}");
+        }
+        let diff = format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,30 +1,30 @@\n{body}");
+        let excerpt = excerpt_for_cited_lines(&diff, "a", false, 2, None)
+            .expect("line 2 is a context line of the hunk");
+        assert!(excerpt.contains(" line2\n"));
+        assert!(!excerpt.contains(" line30\n"));
     }
 }
