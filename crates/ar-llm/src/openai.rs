@@ -205,19 +205,21 @@ impl LlmProvider for OpenAiProvider {
         }
         let parsed: ChatResponse = serde_json::from_str(&text)
             .map_err(|err| Error::Decode(format!("{err}: {}", cap_for_error(&text))))?;
-        let choice = parsed.choices.into_iter().next();
+        let mut content = String::new();
+        let mut finish_reason: Option<String> = None;
+        if let Some(choice) = parsed.choices.into_iter().next() {
+            finish_reason = choice.finish_reason;
+            content = choice.message.content.unwrap_or_default();
+        }
         // `length` means the output cap cut the reply; downstream
         // JSON validation then fails on partial content, which is
         // indistinguishable from malformed output without this log.
-        if choice.as_ref().and_then(|c| c.finish_reason.as_deref()) == Some("length") {
+        if finish_reason.as_deref() == Some("length") {
             tracing::warn!(
                 model = %self.chat_model,
                 "chat completion hit the output token cap (finish_reason=length); the reply is truncated"
             );
         }
-        let content = choice
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default();
         let usage = parsed.usage.unwrap_or_default();
         Ok(CompleteResponse {
             content,

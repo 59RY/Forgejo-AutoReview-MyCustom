@@ -127,6 +127,11 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
 /// Outer environment settings eligible for forwarding to the runtime itself.
 const OCI_RUNTIME_ENV_ALLOWLIST: &[&str] = &["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
 
+/// Reasoning-tier completion cap below which a thinking budget can
+/// starve the review body; see
+/// [`warn_if_reasoning_cap_starves_thinking`].
+const REASONING_CAP_THINKING_FLOOR: u32 = 4096;
+
 /// Raw environment values used to resolve the gateway configuration.
 #[derive(Clone, Copy)]
 struct GatewayStartupEnvValues<'env> {
@@ -2270,13 +2275,8 @@ fn parse_llm_max_tokens(name: &str, raw: Option<&str>) -> Result<Option<u32>> {
     }
 }
 
-/// Reasoning-tier completion cap below which a thinking budget can
-/// starve the review body; see
-/// [`warn_if_reasoning_cap_starves_thinking`].
-const REASONING_CAP_THINKING_FLOOR: u32 = 4096;
-
 /// Warn when `LLM_REASONING_EFFORT` and a small
-/// `LLM_REASONING_MAX_TOKENS` are combined. On OpenRouter /
+/// `LLM_REASONING_MAX_TOKENS` are combined. On `OpenRouter` /
 /// Anthropic the thinking budget is carved out of `max_tokens`, so
 /// a cap under [`REASONING_CAP_THINKING_FLOOR`] can leave too
 /// little room for the review JSON itself. A truncated review does
@@ -2287,14 +2287,14 @@ fn warn_if_reasoning_cap_starves_thinking(
     effort: Option<ReasoningEffort>,
     max_tokens: Option<u32>,
 ) {
-    let (Some(effort), Some(cap)) = (effort, max_tokens) else {
+    let (Some(effort_level), Some(cap)) = (effort, max_tokens) else {
         return;
     };
     if cap >= REASONING_CAP_THINKING_FLOOR {
         return;
     }
     tracing::warn!(
-        effort = effort.as_str(),
+        effort = effort_level.as_str(),
         cap,
         "LLM_REASONING_MAX_TOKENS is small for the configured LLM_REASONING_EFFORT: \
          on OpenRouter/Anthropic the thinking budget is carved out of max_tokens, so \
@@ -2448,7 +2448,7 @@ mod tests {
     fn startup_stays_quiet_when_the_thinking_budget_has_room() {
         for (effort, cap) in [
             (Some(ReasoningEffort::High), Some(4096)),
-            (Some(ReasoningEffort::High), Some(16_384)),
+            (Some(ReasoningEffort::High), Some(5000)),
             (Some(ReasoningEffort::High), None),
             (None, Some(512)),
             (None, None),
