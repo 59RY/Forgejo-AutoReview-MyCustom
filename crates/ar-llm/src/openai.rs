@@ -162,7 +162,9 @@ impl OpenAiProvider {
     /// request. Backends serving reasoning models (e.g. via
     /// `OpenRouter`) use it to size the model's thinking budget;
     /// other backends ignore the field. Unset by default so requests
-    /// carry no `reasoning` block at all.
+    /// carry no `reasoning` block at all. While an effort is set,
+    /// `temperature` is omitted from chat requests as well: extended
+    /// thinking rejects any non-default temperature.
     #[inline]
     #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
     pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
@@ -176,7 +178,11 @@ impl LlmProvider for OpenAiProvider {
     #[inline]
     async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, Error> {
         let mut body = ChatRequest::from_request(&self.chat_model, &req);
-        if self.omit_temperature {
+        // A configured effort implies extended thinking (Anthropic
+        // models via OpenRouter), and thinking rejects any
+        // non-default temperature — so effort drops `temperature`
+        // too, in addition to the explicit omit flag.
+        if self.omit_temperature || self.reasoning_effort.is_some() {
             body.temperature = None;
         }
         if let Some(effort) = self.reasoning_effort {
@@ -878,6 +884,28 @@ mod tests {
         assert_eq!(
             body.get("reasoning"),
             Some(&serde_json::json!({"effort": "high"})),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_omits_temperature_when_reasoning_effort_configured() {
+        // Effort implies extended thinking on Anthropic models (via
+        // OpenRouter), and thinking rejects any non-default
+        // temperature — so a configured effort drops the caller's
+        // temperature even without LLM_OMIT_TEMPERATURE.
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "claude-sonnet-4-5")
+            .expect("provider")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium));
+        let body = captured_chat_body(&server, &provider).await;
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be omitted when an effort is configured: {body}"
+        );
+        assert_eq!(
+            body.get("reasoning"),
+            Some(&serde_json::json!({"effort": "medium"})),
             "{body}"
         );
     }
