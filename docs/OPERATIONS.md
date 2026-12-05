@@ -388,8 +388,9 @@ accepts only the default temperature. Set `LLM_OMIT_TEMPERATURE=true`
 `temperature`. Leave it unset for Ollama and `gpt-4.x`, which keep the
 deterministic `temperature: 0.0`. A tier with a reasoning effort set
 (`LLM_REASONING_EFFORT` / `LLM_CHEAP_EFFORT`) omits `temperature` on
-its own, for the same reason: extended thinking (Anthropic via
-OpenRouter) rejects non-default temperatures.
+its own, as the same precaution: some backends or routes
+(Anthropic via OpenRouter) may reject a non-default temperature
+while thinking is enabled.
 
 Reviews that start failing validation after the per-tier effort /
 cap variables (`LLM_REASONING_EFFORT`, `LLM_REASONING_MAX_TOKENS`,
@@ -398,15 +399,26 @@ truncation, not bad output. On OpenRouter/Anthropic the thinking
 budget is carved out of `max_tokens`, so an effort combined with a
 small reasoning cap can leave too little room for the review JSON;
 the self-heal loop retries against the same cap and the review
-fails — it does not fail open. The gateway warns about this
-combination at startup (reasoning effort set with a cap under
-4096), and the LLM client logs a warning naming the model whenever
-a reply ends with `finish_reason=length`, which distinguishes a
-truncated reply from a malformed one. Raise the cap or lower the
-effort. Note the cheap cap's reach: it applies to every cheap-tier
-call — the simple and agentic verifiers, the PR metadata check
-(skipped on failure) and chat replies, where a truncated reply can
-be posted as-is.
+fails — it does not fail open. Startup warns about this
+combination — in the gateway and in the CLI entry points
+(`agentcore serve`, `review once`, `bench run`) — when the cap
+minus the effort's approximate thinking share (roughly 20/50/80%
+for low/medium/high) leaves an estimated answer budget under
+2048 tokens, and the LLM client logs a warning naming the model
+whenever a reply ends with `finish_reason=length`, which
+distinguishes a truncated reply from a malformed one. Raise the
+cap or lower the effort. Note the cheap cap's reach: it applies
+to every cheap-tier call — the simple and agentic verifiers, the
+PR metadata check (skipped on failure) and chat replies, where a
+truncated reply can be posted as-is.
+
+One accepted trade-off of setting an effort: the tier stops
+sending `temperature`, so the determinism the review prompt
+otherwise gets from `temperature: 0.0` — stable bench scores, no
+repeated findings across incremental reviews, prompt caching —
+is weakened on that tier. Thinking is non-deterministic anyway;
+unset the effort if determinism matters more than the thinking
+budget.
 
 **Local profile (Ollama / vLLM):**
 1. `curl -s ${LLM_BASE_URL}/v1/models | jq '.data[].id'` —

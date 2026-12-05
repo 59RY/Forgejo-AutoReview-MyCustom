@@ -118,8 +118,9 @@ Per-tier reasoning effort and output caps are set with
 `LLM_REASONING_EFFORT` / `LLM_CHEAP_EFFORT` (`low`, `medium` or `high`)
 and `LLM_REASONING_MAX_TOKENS` / `LLM_CHEAP_MAX_TOKENS` (positive
 integers). An effort makes that tier's chat requests carry
-`reasoning: {effort: ...}` and omit `temperature` (extended thinking
-rejects non-default temperatures); a cap becomes the tier's default
+`reasoning: {effort: ...}` and omit `temperature`, as a precaution
+against backends or routes that reject a non-default temperature
+while thinking is enabled; a cap becomes the tier's default
 `max_tokens` for requests that do not set one. All four default to
 unset, in which case nothing extra is sent, and an unrecognised value
 stops startup the same way. Two interactions to size against:
@@ -128,8 +129,11 @@ stops startup the same way. Two interactions to size against:
   `max_tokens`, so an effort combined with a small reasoning cap can
   starve the review JSON. Truncated reviews retry through the
   self-heal loop against the same cap and fail rather than failing
-  open; the gateway warns at startup when a reasoning effort is set
-  with a cap under 4096.
+  open; startup warns — in the gateway and in the CLI entry points
+  (`agentcore serve`, `review once`, `bench run`) — when the cap
+  minus the effort's approximate thinking share (roughly 20/50/80%
+  for low/medium/high) leaves an estimated answer budget under
+  2048 tokens.
 - The cheap cap applies to every cheap-tier call, not just the
   simple verifier: the agentic verifier, the PR metadata check
   (skipped on failure) and chat replies, where a truncated reply can

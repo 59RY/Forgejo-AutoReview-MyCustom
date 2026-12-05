@@ -96,7 +96,8 @@ integer). `bench run` accepts those plus `--llm-cheap-effort`
 (env `LLM_CHEAP_EFFORT`) and `--llm-cheap-max-tokens`
 (env `LLM_CHEAP_MAX_TOKENS`) for the cheap tier it builds. An effort makes
 that tier's chat requests carry `reasoning: {effort: ...}` and omit
-`temperature` (extended thinking rejects non-default temperatures); a cap
+`temperature`, as a precaution against backends or routes that reject a
+non-default temperature while thinking is enabled; a cap
 becomes the tier's default `max_tokens` for requests that do not set one.
 Both default to unset, in which case nothing extra is sent. Any other value
 fails argument parsing with exit code 2; the `gateway` command reads the
