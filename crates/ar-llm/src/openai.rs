@@ -205,10 +205,17 @@ impl LlmProvider for OpenAiProvider {
         }
         let parsed: ChatResponse = serde_json::from_str(&text)
             .map_err(|err| Error::Decode(format!("{err}: {}", cap_for_error(&text))))?;
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
+        let choice = parsed.choices.into_iter().next();
+        // `length` means the output cap cut the reply; downstream
+        // JSON validation then fails on partial content, which is
+        // indistinguishable from malformed output without this log.
+        if choice.as_ref().and_then(|c| c.finish_reason.as_deref()) == Some("length") {
+            tracing::warn!(
+                model = %self.chat_model,
+                "chat completion hit the output token cap (finish_reason=length); the reply is truncated"
+            );
+        }
+        let content = choice
             .and_then(|choice| choice.message.content)
             .unwrap_or_default();
         let usage = parsed.usage.unwrap_or_default();
@@ -401,6 +408,10 @@ struct ChatResponse {
 /// One candidate completion.
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
+    /// Why generation stopped (`stop`, `length`, ...); absent on
+    /// some backends, which must not fail parsing.
+    #[serde(default)]
+    finish_reason: Option<String>,
     /// The assistant message.
     message: ChatMessage,
 }
@@ -908,6 +919,31 @@ mod tests {
             Some(&serde_json::json!({"effort": "medium"})),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_returns_content_when_finish_reason_is_length() {
+        // A reply cut by the output cap still parses and returns the
+        // partial content; `finish_reason` is only surfaced as a
+        // warning so operators can tell truncation from malformed
+        // output downstream.
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"partial\":"}, "finish_reason": "length"}]
+            })))
+            .mount(&server)
+            .await;
+        let resp = provider
+            .complete(CompleteRequest {
+                messages: vec![Message::user("x")],
+                ..Default::default()
+            })
+            .await
+            .expect("ok");
+        assert_eq!(resp.content, "{\"partial\":");
     }
 
     #[tokio::test]
