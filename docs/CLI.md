@@ -89,6 +89,24 @@ deterministic `temperature: 0.0`. Any other value fails argument parsing with
 exit code 2 and an error naming the flag and variable. The `gateway` command
 reads `LLM_OMIT_TEMPERATURE` from its environment with the same rules.
 
+`agentcore serve` and `review once` also accept `--llm-reasoning-effort`
+(env `LLM_REASONING_EFFORT`; `low`, `medium` or `high`) and
+`--llm-reasoning-max-tokens` (env `LLM_REASONING_MAX_TOKENS`; a positive
+integer). `bench run` accepts those plus `--llm-cheap-effort`
+(env `LLM_CHEAP_EFFORT`) and `--llm-cheap-max-tokens`
+(env `LLM_CHEAP_MAX_TOKENS`) for the cheap tier it builds. An effort makes
+that tier's chat requests carry `reasoning: {effort: ...}` and omit
+`temperature` (extended thinking rejects non-default temperatures); a cap
+becomes the tier's default `max_tokens` for requests that do not set one.
+Both default to unset, in which case nothing extra is sent. Any other value
+fails argument parsing with exit code 2; the `gateway` command reads the
+four variables from its environment and fails startup on a bad value
+instead. Size the pair together: on OpenRouter/Anthropic the thinking
+budget is carved out of `max_tokens`, so a small reasoning cap next to an
+effort can starve the review JSON — and a cheap-tier cap applies to every
+cheap call (the verifiers, the PR metadata check and chat replies), not
+just the simple verifier. See [Operations](./OPERATIONS.md#31-llm-errors).
+
 Benchmark fixture details live in [Benchmarks](./BENCHMARKS.md).
 
 ## Gateway isolation flags
@@ -116,15 +134,18 @@ Configure exactly one repository provider for semantic-review invocations.
 Forgejo mode uses the same runtime inputs as the gateway:
 `--forgejo-url`/`FORGEJO_BASE_URL`, `--token`/`AR_FORGEJO_TOKEN`,
 `--llm-base-url`/`LLM_BASE_URL`, optional `--llm-api-key`/`LLM_API_KEY`,
-`--llm-model`/`LLM_REASONING_MODEL`, and optional
-`--llm-omit-temperature`/`LLM_OMIT_TEMPERATURE`.
+`--llm-model`/`LLM_REASONING_MODEL`, optional
+`--llm-omit-temperature`/`LLM_OMIT_TEMPERATURE`, and optional
+`--llm-reasoning-effort`/`LLM_REASONING_EFFORT` and
+`--llm-reasoning-max-tokens`/`LLM_REASONING_MAX_TOKENS`.
 
 GitHub mode uses GitHub App credentials: `--github-api-url`/`GITHUB_API_URL`
 (default `https://api.github.com`), `--github-app-id`/`GITHUB_APP_ID`,
 `--github-app-private-key`/`GITHUB_APP_PRIVATE_KEY`, `--llm-base-url`/
 `LLM_BASE_URL`, optional `--llm-api-key`/`LLM_API_KEY`, and `--llm-model`/
 `LLM_REASONING_MODEL`, plus optional `--llm-omit-temperature`/
-`LLM_OMIT_TEMPERATURE`. The private key may be provided as a PEM string or with
+`LLM_OMIT_TEMPERATURE`, `--llm-reasoning-effort`/`LLM_REASONING_EFFORT`
+and `--llm-reasoning-max-tokens`/`LLM_REASONING_MAX_TOKENS`. The private key may be provided as a PEM string or with
 literal `\n` escapes in environment variables. GitHub semantic-review
 invocations, including chat commands, must include `installation_id`; the
 runtime mints a scoped installation token for the requested repository and uses
