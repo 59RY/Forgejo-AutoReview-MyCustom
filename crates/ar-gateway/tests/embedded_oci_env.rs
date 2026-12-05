@@ -31,6 +31,10 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
         "FORGEJO_BASE_URL",
         "AR_FORGEJO_TOKEN",
         "LLM_BASE_URL",
+        "LLM_REASONING_EFFORT",
+        "LLM_CHEAP_EFFORT",
+        "LLM_REASONING_MAX_TOKENS",
+        "LLM_CHEAP_MAX_TOKENS",
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_RUNTIME_DIR",
         "UNRELATED_TOKEN",
@@ -53,7 +57,7 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
     fs::write(
         &runtime,
         format!(
-            "#!/bin/sh\n{{\nprintf 'DBUS_SESSION_BUS_ADDRESS=%s\\n' \"$DBUS_SESSION_BUS_ADDRESS\"\nprintf 'XDG_RUNTIME_DIR=%s\\n' \"$XDG_RUNTIME_DIR\"\nprintf 'UNRELATED_TOKEN=%s\\n' \"$UNRELATED_TOKEN\"\n}} > '{}'\n",
+            "#!/bin/sh\n{{\nprintf 'DBUS_SESSION_BUS_ADDRESS=%s\\n' \"$DBUS_SESSION_BUS_ADDRESS\"\nprintf 'XDG_RUNTIME_DIR=%s\\n' \"$XDG_RUNTIME_DIR\"\nprintf 'LLM_REASONING_EFFORT=%s\\n' \"$LLM_REASONING_EFFORT\"\nprintf 'LLM_CHEAP_EFFORT=%s\\n' \"$LLM_CHEAP_EFFORT\"\nprintf 'LLM_REASONING_MAX_TOKENS=%s\\n' \"$LLM_REASONING_MAX_TOKENS\"\nprintf 'LLM_CHEAP_MAX_TOKENS=%s\\n' \"$LLM_CHEAP_MAX_TOKENS\"\nprintf 'UNRELATED_TOKEN=%s\\n' \"$UNRELATED_TOKEN\"\n}} > '{}'\n",
             observed_env.display()
         ),
     )
@@ -68,6 +72,10 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
     env::set_var("FORGEJO_BASE_URL", "https://forgejo.example.test");
     env::set_var("AR_FORGEJO_TOKEN", "forgejo-token-value-that-must-not-leak");
     env::set_var("LLM_BASE_URL", "https://llm.example.test/v1");
+    env::set_var("LLM_REASONING_EFFORT", "high");
+    env::set_var("LLM_CHEAP_EFFORT", "low");
+    env::set_var("LLM_REASONING_MAX_TOKENS", "8192");
+    env::set_var("LLM_CHEAP_MAX_TOKENS", "2048");
     env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus");
     env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
     env::set_var("UNRELATED_TOKEN", "ambient-token-must-not-propagate");
@@ -90,6 +98,20 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
             && !observed.contains("ambient-token-must-not-propagate"),
         "secret-like unrelated ambient variables must not be passed to the OCI runtime; observed runtime env:\n{observed}"
     );
+    // The per-tier effort / cap settings are staged into the inner
+    // gateway's config (it builds the providers); like every other
+    // inner-only setting they must not leak into the runtime's own env.
+    for (name, value) in [
+        ("LLM_REASONING_EFFORT", "high"),
+        ("LLM_CHEAP_EFFORT", "low"),
+        ("LLM_REASONING_MAX_TOKENS", "8192"),
+        ("LLM_CHEAP_MAX_TOKENS", "2048"),
+    ] {
+        assert!(
+            observed.contains(&format!("{name}=\n")) && !observed.contains(value),
+            "{name} is inner-gateway config and must not be passed to the OCI runtime; observed runtime env:\n{observed}"
+        );
+    }
 }
 
 #[cfg(unix)]
