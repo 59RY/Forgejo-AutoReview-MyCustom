@@ -533,12 +533,14 @@ mod tests {
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// One captured tracing event: its level and every field
-    /// rendered as a string (the message under `message`).
+    /// One captured tracing event: its level, its target, and
+    /// every field rendered as a string (the message under
+    /// `message`).
     #[derive(Debug, Clone)]
     struct CapturedEvent {
         fields: Vec<(String, String)>,
         level: Level,
+        target: String,
     }
 
     impl CapturedEvent {
@@ -550,7 +552,8 @@ mod tests {
         }
     }
 
-    /// Records every event's level and fields, for log assertions.
+    /// Records every event's level, target, and fields, for log
+    /// assertions.
     struct CapturingSubscriber {
         events: Arc<Mutex<Vec<CapturedEvent>>>,
     }
@@ -571,6 +574,7 @@ mod tests {
                 .push(CapturedEvent {
                     fields: visitor.fields,
                     level: *event.metadata().level(),
+                    target: event.metadata().target().to_owned(),
                 });
         }
 
@@ -1072,9 +1076,19 @@ mod tests {
         });
         assert_eq!(content, "{\"partial\":");
         let captured = events.lock().expect("events lock");
-        assert_eq!(captured.len(), 1, "expected one event, got {captured:?}");
-        let event = captured.first().expect("one event");
-        assert_eq!(event.level, Level::WARN, "{event:?}");
+        // The capture sees every event on this thread, including
+        // reqwest/hyper connection chatter at TRACE/DEBUG; only
+        // this crate's warnings are the signal under test.
+        let warnings: Vec<&CapturedEvent> = captured
+            .iter()
+            .filter(|event| event.level <= Level::WARN && event.target.starts_with("ar_llm"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one ar_llm warning, got {warnings:?} (all captured: {captured:?})"
+        );
+        let event = warnings.first().expect("one warning");
         let message = event.field("message").unwrap_or_default();
         assert!(message.contains("finish_reason=length"), "{message}");
         assert_eq!(event.field("model"), Some("qwen2.5"));
