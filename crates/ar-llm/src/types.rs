@@ -24,6 +24,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     /// Wire name of this effort level (`low` / `medium` / `high`).
     #[inline]
+    #[must_use = "the wire name is the result; ignoring it discards the conversion"]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::High => "high",
@@ -35,6 +36,7 @@ impl ReasoningEffort {
     /// Parse a wire name, tolerating surrounding whitespace and any
     /// letter case, so operator-supplied env values like `High` work.
     #[inline]
+    #[must_use = "the parsed effort is the result; ignoring it discards the parse"]
     pub fn from_wire_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "high" => Some(Self::High),

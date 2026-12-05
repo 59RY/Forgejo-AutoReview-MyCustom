@@ -21,6 +21,10 @@ pub struct OpenAiProvider {
     base: Url,
     /// Model named in every `/v1/chat/completions` request.
     chat_model: String,
+    /// Fallback completion token cap for `/v1/chat/completions`
+    /// requests whose [`CompleteRequest::max_tokens`] is unset; a
+    /// caller-supplied cap always wins.
+    default_max_tokens: Option<u32>,
     /// Optional Ollama `options.num_ctx` sent on every `/v1/embeddings`
     /// POST. Hosted `OpenAI` ignores unknown fields, but Ollama uses
     /// it to size the model's context window for that request — so
@@ -40,10 +44,6 @@ pub struct OpenAiProvider {
     /// `/v1/chat/completions` request when set. Per-tier by
     /// construction: each tier's provider instance carries its own.
     reasoning_effort: Option<ReasoningEffort>,
-    /// Fallback completion token cap for `/v1/chat/completions`
-    /// requests whose [`CompleteRequest::max_tokens`] is unset; a
-    /// caller-supplied cap always wins.
-    default_max_tokens: Option<u32>,
 }
 
 impl OpenAiProvider {
@@ -96,12 +96,12 @@ impl OpenAiProvider {
         Ok(Self {
             base,
             chat_model: chat_model.to_owned(),
+            default_max_tokens: None,
             embed_num_ctx: None,
             embedding_model: None,
             http,
             omit_temperature: false,
             reasoning_effort: None,
-            default_max_tokens: None,
         })
     }
 
@@ -111,6 +111,18 @@ impl OpenAiProvider {
             .join("v1/")
             .and_then(|v1| v1.join(path.trim_start_matches('/')))
             .map_err(|err| Error::InvalidBaseUrl(err.to_string()))
+    }
+
+    /// Cap completion tokens on `/v1/chat/completions` requests that
+    /// do not set [`CompleteRequest::max_tokens`] themselves. A
+    /// caller-supplied cap always wins; this is the per-tier default
+    /// an operator configures so a runaway generation (or a reply cut
+    /// mid-JSON) is bounded without every call site opting in.
+    #[inline]
+    #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
+    pub const fn with_default_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.default_max_tokens = max_tokens;
+        self
     }
 
     /// Set Ollama's `options.num_ctx` for embedding requests. Use
@@ -155,18 +167,6 @@ impl OpenAiProvider {
     #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
     pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
-        self
-    }
-
-    /// Cap completion tokens on `/v1/chat/completions` requests that
-    /// do not set [`CompleteRequest::max_tokens`] themselves. A
-    /// caller-supplied cap always wins; this is the per-tier default
-    /// an operator configures so a runaway generation (or a reply cut
-    /// mid-JSON) is bounded without every call site opting in.
-    #[inline]
-    #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
-    pub const fn with_default_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
-        self.default_max_tokens = max_tokens;
         self
     }
 }
