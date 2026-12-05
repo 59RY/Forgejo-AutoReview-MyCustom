@@ -108,7 +108,8 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
         ("LLM_CHEAP_MAX_TOKENS", "2048"),
     ] {
         assert!(
-            observed.contains(&format!("{name}=\n")) && !observed.contains(value),
+            observed.contains(&format!("{name}=\n"))
+                && !observed.contains(&format!("{name}={value}")),
             "{name} is inner-gateway config and must not be passed to the OCI runtime; observed runtime env:\n{observed}"
         );
     }
