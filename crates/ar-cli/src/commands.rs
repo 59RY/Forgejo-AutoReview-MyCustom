@@ -19,7 +19,10 @@ use ar_forgejo::{
 };
 use ar_github::{GitHubAppJwt, InstallationTokenRequest, Permission};
 use ar_index::{LearningRecord, LearningsStore};
-use ar_llm::{ModelTier, OpenAiProvider, ReasoningEffort, Router as LlmRouter};
+use ar_llm::{
+    warn_if_reasoning_cap_starves_thinking, ModelTier, OpenAiProvider, ReasoningEffort,
+    Router as LlmRouter,
+};
 use ar_orchestrator::{
     run_review_job, InMemoryReviewHistory, InlineDispatcher, JobDispatcher, ReviewHistory,
     ReviewJob,
@@ -853,6 +856,7 @@ fn build_reasoning_llm(
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_max_tokens: Option<u32>,
 ) -> Result<Arc<LlmRouter>> {
+    warn_if_reasoning_cap_starves_thinking(reasoning_effort, reasoning_max_tokens);
     let provider = Arc::new(
         OpenAiProvider::new(llm_base_url, llm_api_key, llm_model)
             .context("build reasoning LLM provider")?

@@ -16,7 +16,10 @@ use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
 };
-use ar_llm::{ModelTier, OpenAiProvider, ReasoningEffort, Router as LlmRouter};
+use ar_llm::{
+    warn_if_reasoning_cap_starves_thinking, ModelTier, OpenAiProvider, ReasoningEffort,
+    Router as LlmRouter,
+};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
@@ -126,11 +129,6 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
 
 /// Outer environment settings eligible for forwarding to the runtime itself.
 const OCI_RUNTIME_ENV_ALLOWLIST: &[&str] = &["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
-
-/// Reasoning-tier completion cap below which a thinking budget can
-/// starve the review body; see
-/// [`warn_if_reasoning_cap_starves_thinking`].
-const REASONING_CAP_THINKING_FLOOR: u32 = 4096;
 
 /// Raw environment values used to resolve the gateway configuration.
 #[derive(Clone, Copy)]
@@ -2275,34 +2273,6 @@ fn parse_llm_max_tokens(name: &str, raw: Option<&str>) -> Result<Option<u32>> {
     }
 }
 
-/// Warn when `LLM_REASONING_EFFORT` and a small
-/// `LLM_REASONING_MAX_TOKENS` are combined. On `OpenRouter` /
-/// Anthropic the thinking budget is carved out of `max_tokens`, so
-/// a cap under [`REASONING_CAP_THINKING_FLOOR`] can leave too
-/// little room for the review JSON itself. A truncated review does
-/// not fail open: the self-heal loop retries against the same cap
-/// and the review fails, so surface the combination at startup
-/// rather than at the first failed review.
-fn warn_if_reasoning_cap_starves_thinking(
-    effort: Option<ReasoningEffort>,
-    max_tokens: Option<u32>,
-) {
-    let (Some(effort_level), Some(cap)) = (effort, max_tokens) else {
-        return;
-    };
-    if cap >= REASONING_CAP_THINKING_FLOOR {
-        return;
-    }
-    tracing::warn!(
-        effort = effort_level.as_str(),
-        cap,
-        "LLM_REASONING_MAX_TOKENS is small for the configured LLM_REASONING_EFFORT: \
-         on OpenRouter/Anthropic the thinking budget is carved out of max_tokens, so \
-         the cap can starve the review JSON and fail reviews through the self-heal \
-         retry loop; raise the cap or lower the effort"
-    );
-}
-
 /// Trim an optional CI action token and reject invalid configured values.
 fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     let Some(raw_token) = raw else {
@@ -2434,21 +2404,30 @@ mod tests {
 
     #[test]
     fn startup_warns_when_reasoning_cap_can_starve_the_thinking_budget() {
-        let events = capture_thinking_budget_warning(Some(ReasoningEffort::High), Some(2048));
-        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
-        let event = &events[0];
-        assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
-        let message = event.field("message").unwrap_or_default();
-        assert!(message.contains("thinking budget"), "{message}");
-        assert!(message.contains("self-heal"), "{message}");
-        assert_eq!(event.field("cap"), Some("2048"));
+        // High effort leaves only ~20% of the cap for the answer, so
+        // even 8192 tokens estimate under the answer floor.
+        for cap in [2048, 8192] {
+            let events = capture_thinking_budget_warning(Some(ReasoningEffort::High), Some(cap));
+            assert_eq!(
+                events.len(),
+                1,
+                "cap={cap}: expected one event, got {events:?}"
+            );
+            let event = &events[0];
+            assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
+            let message = event.field("message").unwrap_or_default();
+            assert!(message.contains("thinking budget"), "{message}");
+            assert!(message.contains("self-heal"), "{message}");
+            assert_eq!(event.field("cap"), Some(cap.to_string().as_str()));
+        }
     }
 
     #[test]
     fn startup_stays_quiet_when_the_thinking_budget_has_room() {
         for (effort, cap) in [
-            (Some(ReasoningEffort::High), Some(4096)),
-            (Some(ReasoningEffort::High), Some(5000)),
+            (Some(ReasoningEffort::Medium), Some(0x4000)),
+            (Some(ReasoningEffort::High), Some(0x4000)),
+            (Some(ReasoningEffort::Low), Some(4096)),
             (Some(ReasoningEffort::High), None),
             (None, Some(512)),
             (None, None),

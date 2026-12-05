@@ -1,6 +1,11 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+/// Answer budget, in tokens, below which a review body is unlikely
+/// to fit next to the thinking budget; see
+/// [`reasoning_cap_risks_starving_answer`].
+pub const MIN_REASONING_ANSWER_TOKENS: u32 = 2048;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTier {
@@ -43,6 +48,21 @@ impl ReasoningEffort {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             _ => None,
+        }
+    }
+
+    /// Approximate percentage of a completion cap that `OpenRouter`
+    /// carves out for the Anthropic thinking budget at this effort
+    /// (low ~20%, medium ~50%, high ~80%). The ratios are the
+    /// provider's sizing heuristic, not a guarantee; they only feed
+    /// the starvation estimate in [`estimated_answer_tokens`].
+    #[inline]
+    #[must_use = "the percentage is the result; ignoring it discards the estimate input"]
+    pub const fn thinking_budget_percent(self) -> u32 {
+        match self {
+            Self::Low => 20,
+            Self::Medium => 50,
+            Self::High => 80,
         }
     }
 }
@@ -193,6 +213,126 @@ pub trait LlmProvider: Send + Sync {
         match tier {
             ModelTier::Embedding => self.embedding_model_name(),
             ModelTier::Cheap | ModelTier::Reasoning => self.completion_model_name(),
+        }
+    }
+}
+
+/// Tokens estimated to remain for the answer itself when a
+/// completion cap of `max_tokens` is combined with `effort`: the
+/// cap minus the effort's approximate thinking share
+/// ([`ReasoningEffort::thinking_budget_percent`]).
+#[inline]
+#[must_use = "the estimate is the result; ignoring it discards the computation"]
+pub fn estimated_answer_tokens(effort: ReasoningEffort, max_tokens: u32) -> u32 {
+    let percent = u64::from(effort.thinking_budget_percent());
+    let cap = u64::from(max_tokens);
+    // The product fits a u64 for every u32 cap (percent <= 80) and
+    // the quotient never exceeds the cap, so narrowing the quotient
+    // back to u32 is lossless; the early returns are unreachable
+    // safeguards, not expected paths.
+    let Some(product) = cap.checked_mul(percent) else {
+        return max_tokens;
+    };
+    let Some(thinking) = product.checked_div(100) else {
+        return max_tokens;
+    };
+    match u32::try_from(thinking) {
+        Ok(thinking_tokens) => max_tokens.saturating_sub(thinking_tokens),
+        Err(_) => max_tokens,
+    }
+}
+
+/// Whether combining `effort` with a completion cap risks starving
+/// the answer: both must be set, and the estimated answer budget
+/// ([`estimated_answer_tokens`]) must fall under
+/// [`MIN_REASONING_ANSWER_TOKENS`].
+#[inline]
+#[must_use = "the risk verdict is the result; ignoring it discards the check"]
+pub fn reasoning_cap_risks_starving_answer(
+    effort: Option<ReasoningEffort>,
+    max_tokens: Option<u32>,
+) -> bool {
+    match (effort, max_tokens) {
+        (Some(level), Some(cap)) => {
+            estimated_answer_tokens(level, cap) < MIN_REASONING_ANSWER_TOKENS
+        }
+        _ => false,
+    }
+}
+
+/// Warn when a reasoning effort combined with a small completion
+/// cap can starve the answer, per
+/// [`reasoning_cap_risks_starving_answer`]. On `OpenRouter` /
+/// Anthropic the thinking budget is carved out of `max_tokens`, so
+/// a truncated review does not fail open: the self-heal loop
+/// retries against the same cap and the review fails. Callers that
+/// build a reasoning provider from operator settings (the gateway,
+/// `agentcore serve`, `review once`, `bench run`) call this so the
+/// combination surfaces at startup rather than at the first failed
+/// review.
+#[inline]
+pub fn warn_if_reasoning_cap_starves_thinking(
+    effort: Option<ReasoningEffort>,
+    max_tokens: Option<u32>,
+) {
+    if !reasoning_cap_risks_starving_answer(effort, max_tokens) {
+        return;
+    }
+    let (Some(effort_level), Some(cap)) = (effort, max_tokens) else {
+        return;
+    };
+    tracing::warn!(
+        effort = effort_level.as_str(),
+        cap,
+        estimated_answer_tokens = estimated_answer_tokens(effort_level, cap),
+        "LLM_REASONING_MAX_TOKENS is small for the configured LLM_REASONING_EFFORT: \
+         on OpenRouter/Anthropic the thinking budget is carved out of max_tokens \
+         (roughly 20/50/80% for low/medium/high), so the cap can starve the review \
+         JSON and fail reviews through the self-heal retry loop; raise the cap or \
+         lower the effort"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_answer_tokens_subtracts_the_thinking_share() {
+        // Shares are approximate: low ~20%, medium ~50%, high ~80%.
+        assert_eq!(estimated_answer_tokens(ReasoningEffort::High, 8192), 1639);
+        assert_eq!(estimated_answer_tokens(ReasoningEffort::High, 0x4000), 3277);
+        assert_eq!(
+            estimated_answer_tokens(ReasoningEffort::Medium, 0x4000),
+            8192
+        );
+        assert_eq!(estimated_answer_tokens(ReasoningEffort::Low, 4096), 3277);
+    }
+
+    #[test]
+    fn reasoning_cap_risks_starving_answer_only_when_the_estimate_is_small() {
+        // High effort leaves ~20% of the cap for the answer, so even
+        // 8192 tokens estimate under the floor.
+        assert!(reasoning_cap_risks_starving_answer(
+            Some(ReasoningEffort::High),
+            Some(8192)
+        ));
+        assert!(reasoning_cap_risks_starving_answer(
+            Some(ReasoningEffort::High),
+            Some(2048)
+        ));
+        for (effort, cap) in [
+            (Some(ReasoningEffort::Medium), Some(0x4000)),
+            (Some(ReasoningEffort::High), Some(0x4000)),
+            (Some(ReasoningEffort::Low), Some(4096)),
+            (Some(ReasoningEffort::High), None),
+            (None, Some(512)),
+            (None, None),
+        ] {
+            assert!(
+                !reasoning_cap_risks_starving_answer(effort, cap),
+                "effort={effort:?} cap={cap:?} must not warn"
+            );
         }
     }
 }

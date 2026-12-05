@@ -12,7 +12,9 @@
 use crate::cli::BenchArgs;
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{
+    warn_if_reasoning_cap_starves_thinking, ModelTier, OpenAiProvider, Router as LlmRouter,
+};
 use ar_prompts::ReviewOutput;
 use ar_prompts::{
     fence_nonce, japanese_output_enabled, process_nonce_salt, render_review_prompt,
@@ -494,6 +496,10 @@ fn is_regular_json_file(file_type: fs::FileType, path: &Path) -> bool {
 /// Router with the reasoning tier and, when configured, the cheap
 /// verifier tier.
 fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
+    warn_if_reasoning_cap_starves_thinking(
+        args.llm_reasoning_effort,
+        args.llm_reasoning_max_tokens,
+    );
     let reasoning = Arc::new(
         OpenAiProvider::new(
             &args.llm_base_url,
