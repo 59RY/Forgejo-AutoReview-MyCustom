@@ -29,6 +29,12 @@ LLM_BASE_URL=http://ollama.example.internal:11434
 LLM_REASONING_MODEL=qwen2.5-coder:32b
 # Set to true for OpenAI reasoning models (gpt-5.x, gpt-6.x, o-series).
 # LLM_OMIT_TEMPERATURE=true
+# Per-tier reasoning effort (low/medium/high) and default completion
+# caps (positive integers). Unset sends neither.
+# LLM_REASONING_EFFORT=medium
+# LLM_REASONING_MAX_TOKENS=16384
+# LLM_CHEAP_EFFORT=low
+# LLM_CHEAP_MAX_TOKENS=4096
 
 # Optional explicit persistence paths. If unset, the gateway chooses SQLite
 # paths under its state directory; use :memory: only for volatile evaluation.
@@ -108,8 +114,35 @@ it. Leave it unset for Ollama and `gpt-4.x` so reviews keep the deterministic
 `temperature: 0.0`. An unrecognised value stops the gateway, the AgentCore
 runtime and the CLI at startup with an error naming the variable.
 
+Per-tier reasoning effort and output caps are set with
+`LLM_REASONING_EFFORT` / `LLM_CHEAP_EFFORT` (`low`, `medium` or `high`)
+and `LLM_REASONING_MAX_TOKENS` / `LLM_CHEAP_MAX_TOKENS` (positive
+integers). An effort makes that tier's chat requests carry
+`reasoning: {effort: ...}` and omit `temperature`, as a precaution
+against backends or routes that reject a non-default temperature
+while thinking is enabled; a cap becomes the tier's default
+`max_tokens` for requests that do not set one. All four default to
+unset, in which case nothing extra is sent, and an unrecognised value
+stops startup the same way. Two interactions to size against:
+
+- On OpenRouter/Anthropic the thinking budget is carved out of
+  `max_tokens`, so an effort combined with a small reasoning cap can
+  starve the review JSON. Truncated reviews retry through the
+  self-heal loop against the same cap and fail rather than failing
+  open; startup warns — in the gateway and in the CLI entry points
+  (`agentcore serve`, `review once`, `bench run`) — when the cap
+  minus the effort's approximate thinking share (roughly 20/50/80%
+  for low/medium/high) leaves an estimated answer budget under
+  2048 tokens.
+- The cheap cap applies to every cheap-tier call, not just the
+  simple verifier: the agentic verifier, the PR metadata check
+  (skipped on failure) and chat replies, where a truncated reply can
+  be posted as-is.
+
 Forgejo AgentCore review uses `FORGEJO_BASE_URL`, `AR_FORGEJO_TOKEN`, and
-`LLM_BASE_URL`; both modes also honour `LLM_OMIT_TEMPERATURE`. GitHub AgentCore review uses GitHub App credentials:
+`LLM_BASE_URL`; both modes also honour `LLM_OMIT_TEMPERATURE` and the
+reasoning pair `LLM_REASONING_EFFORT` / `LLM_REASONING_MAX_TOKENS`,
+which `runtime-config.json` lists in the runtime's environment contract. GitHub AgentCore review uses GitHub App credentials:
 `GITHUB_API_URL` (optional, defaults to `https://api.github.com`),
 `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `LLM_BASE_URL`. For GitHub, pass
 the repository installation id in each CI invocation payload as

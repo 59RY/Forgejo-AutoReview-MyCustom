@@ -7,7 +7,9 @@
 
 #[cfg(test)]
 use crate::types::Message;
-use crate::types::{CompleteRequest, CompleteResponse, Error, LlmProvider, ResponseFormat, Role};
+use crate::types::{
+    CompleteRequest, CompleteResponse, Error, LlmProvider, ReasoningEffort, ResponseFormat, Role,
+};
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,10 @@ pub struct OpenAiProvider {
     base: Url,
     /// Model named in every `/v1/chat/completions` request.
     chat_model: String,
+    /// Fallback completion token cap for `/v1/chat/completions`
+    /// requests whose [`CompleteRequest::max_tokens`] is unset; a
+    /// caller-supplied cap always wins.
+    default_max_tokens: Option<u32>,
     /// Optional Ollama `options.num_ctx` sent on every `/v1/embeddings`
     /// POST. Hosted `OpenAI` ignores unknown fields, but Ollama uses
     /// it to size the model's context window for that request — so
@@ -34,6 +40,10 @@ pub struct OpenAiProvider {
     /// `temperature`, whatever the caller set. `OpenAI` reasoning
     /// models reject any non-default temperature.
     omit_temperature: bool,
+    /// Reasoning effort sent as `reasoning.effort` on every
+    /// `/v1/chat/completions` request when set. Per-tier by
+    /// construction: each tier's provider instance carries its own.
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl OpenAiProvider {
@@ -86,10 +96,12 @@ impl OpenAiProvider {
         Ok(Self {
             base,
             chat_model: chat_model.to_owned(),
+            default_max_tokens: None,
             embed_num_ctx: None,
             embedding_model: None,
             http,
             omit_temperature: false,
+            reasoning_effort: None,
         })
     }
 
@@ -99,6 +111,18 @@ impl OpenAiProvider {
             .join("v1/")
             .and_then(|v1| v1.join(path.trim_start_matches('/')))
             .map_err(|err| Error::InvalidBaseUrl(err.to_string()))
+    }
+
+    /// Cap completion tokens on `/v1/chat/completions` requests that
+    /// do not set [`CompleteRequest::max_tokens`] themselves. A
+    /// caller-supplied cap always wins; this is the per-tier default
+    /// an operator configures so a runaway generation (or a reply cut
+    /// mid-JSON) is bounded without every call site opting in.
+    #[inline]
+    #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
+    pub const fn with_default_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.default_max_tokens = max_tokens;
+        self
     }
 
     /// Set Ollama's `options.num_ctx` for embedding requests. Use
@@ -133,6 +157,21 @@ impl OpenAiProvider {
         self.omit_temperature = omit;
         self
     }
+
+    /// Send `reasoning.effort` on every `/v1/chat/completions`
+    /// request. Backends serving reasoning models (e.g. via
+    /// `OpenRouter`) use it to size the model's thinking budget;
+    /// other backends ignore the field. Unset by default so requests
+    /// carry no `reasoning` block at all. While an effort is set,
+    /// `temperature` is omitted from chat requests as well, as a
+    /// precaution: some backends or routes may reject a non-default
+    /// temperature while thinking is enabled.
+    #[inline]
+    #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
+    pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
 }
 
 #[async_trait]
@@ -140,8 +179,21 @@ impl LlmProvider for OpenAiProvider {
     #[inline]
     async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, Error> {
         let mut body = ChatRequest::from_request(&self.chat_model, &req);
-        if self.omit_temperature {
+        // A configured effort implies extended thinking (Anthropic
+        // models via OpenRouter); some backends or routes may
+        // reject a non-default temperature while thinking is
+        // enabled, so effort drops `temperature` too as a
+        // precaution, in addition to the explicit omit flag.
+        if self.omit_temperature || self.reasoning_effort.is_some() {
             body.temperature = None;
+        }
+        if let Some(effort) = self.reasoning_effort {
+            body.reasoning = Some(WireReasoning {
+                effort: effort.as_str(),
+            });
+        }
+        if body.max_tokens.is_none() {
+            body.max_tokens = self.default_max_tokens;
         }
         let url = self.url("chat/completions")?;
         let resp = self.http.post(url).json(&body).send().await?;
@@ -155,12 +207,21 @@ impl LlmProvider for OpenAiProvider {
         }
         let parsed: ChatResponse = serde_json::from_str(&text)
             .map_err(|err| Error::Decode(format!("{err}: {}", cap_for_error(&text))))?;
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default();
+        let mut content = String::new();
+        let mut finish_reason: Option<String> = None;
+        if let Some(choice) = parsed.choices.into_iter().next() {
+            finish_reason = choice.finish_reason;
+            content = choice.message.content.unwrap_or_default();
+        }
+        // `length` means the output cap cut the reply; downstream
+        // JSON validation then fails on partial content, which is
+        // indistinguishable from malformed output without this log.
+        if finish_reason.as_deref() == Some("length") {
+            tracing::warn!(
+                model = %self.chat_model,
+                "chat completion hit the output token cap (finish_reason=length); the reply is truncated"
+            );
+        }
         let usage = parsed.usage.unwrap_or_default();
         Ok(CompleteResponse {
             content,
@@ -241,6 +302,9 @@ struct ChatRequest<'req> {
     /// Sampling temperature.
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    /// Reasoning effort block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<WireReasoning>,
     /// Structured-output constraint.
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<WireResponseFormat<'req>>,
@@ -284,9 +348,17 @@ impl<'req> ChatRequest<'req> {
             messages,
             max_tokens: req.max_tokens,
             temperature: req.temperature,
+            reasoning: None,
             response_format,
         }
     }
+}
+
+/// `reasoning` block on the wire.
+#[derive(Debug, Serialize)]
+struct WireReasoning {
+    /// Effort level name (`low` / `medium` / `high`).
+    effort: &'static str,
 }
 
 /// One chat message on the wire.
@@ -340,6 +412,10 @@ struct ChatResponse {
 /// One candidate completion.
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
+    /// Why generation stopped (`stop`, `length`, ...); absent on
+    /// some backends, which must not fail parsing.
+    #[serde(default)]
+    finish_reason: Option<String>,
     /// The assistant message.
     message: ChatMessage,
 }
@@ -446,8 +522,96 @@ fn role_str(role: Role) -> &'static str {
 )]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
+    use core::fmt;
+    use std::sync::Mutex;
+    use tokio::runtime::Builder;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Level, Metadata, Subscriber};
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// One captured tracing event: its level, its target, and
+    /// every field rendered as a string (the message under
+    /// `message`).
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        fields: Vec<(String, String)>,
+        level: Level,
+        target: String,
+    }
+
+    impl CapturedEvent {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|entry| entry.0 == name)
+                .map(|entry| entry.1.as_str())
+        }
+    }
+
+    /// Records every event's level, target, and fields, for log
+    /// assertions.
+    struct CapturingSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = FieldVisitor::default();
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(CapturedEvent {
+                    fields: visitor.fields,
+                    level: *event.metadata().level(),
+                    target: event.metadata().target().to_owned(),
+                });
+        }
+
+        fn exit(&self, _span: &Id) {}
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+    }
+
+    #[derive(Default)]
+    struct FieldVisitor {
+        fields: Vec<(String, String)>,
+    }
+
+    impl Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.fields.push((
+                field.name().to_owned(),
+                format!("{value:?}").trim_matches('"').to_owned(),
+            ));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields
+                .push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.fields
+                .push((field.name().to_owned(), value.to_string()));
+        }
+    }
 
     #[test]
     fn subpath_base_url_keeps_path_when_joined() {
@@ -753,6 +917,25 @@ mod tests {
         server: &MockServer,
         provider: &OpenAiProvider,
     ) -> serde_json::Value {
+        captured_chat_body_for(
+            server,
+            provider,
+            CompleteRequest {
+                messages: vec![Message::user("x")],
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Send `req` through `provider` and return the JSON body the mock
+    /// server captured.
+    async fn captured_chat_body_for(
+        server: &MockServer,
+        provider: &OpenAiProvider,
+        req: CompleteRequest,
+    ) -> serde_json::Value {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -760,14 +943,7 @@ mod tests {
             })))
             .mount(server)
             .await;
-        provider
-            .complete(CompleteRequest {
-                messages: vec![Message::user("x")],
-                temperature: Some(0.0),
-                ..Default::default()
-            })
-            .await
-            .expect("ok");
+        provider.complete(req).await.expect("ok");
         let requests = server
             .received_requests()
             .await
@@ -798,6 +974,192 @@ mod tests {
             body.get("temperature"),
             Some(&serde_json::json!(0.0)),
             "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_sends_reasoning_effort_when_configured() {
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "gpt-5.1")
+            .expect("provider")
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+        let body = captured_chat_body(&server, &provider).await;
+        assert_eq!(
+            body.get("reasoning"),
+            Some(&serde_json::json!({"effort": "high"})),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_omits_temperature_when_reasoning_effort_configured() {
+        // Effort implies extended thinking on Anthropic models (via
+        // OpenRouter); some routes may reject a non-default
+        // temperature while thinking is enabled, so a configured
+        // effort drops the caller's temperature as a precaution,
+        // even without LLM_OMIT_TEMPERATURE.
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "claude-sonnet-4-5")
+            .expect("provider")
+            .with_reasoning_effort(Some(ReasoningEffort::Medium));
+        let body = captured_chat_body(&server, &provider).await;
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be omitted when an effort is configured: {body}"
+        );
+        assert_eq!(
+            body.get("reasoning"),
+            Some(&serde_json::json!({"effort": "medium"})),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_returns_content_when_finish_reason_is_length() {
+        // A reply cut by the output cap still parses and returns the
+        // partial content; `finish_reason` is only surfaced as a
+        // warning so operators can tell truncation from malformed
+        // output downstream.
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"partial\":"}, "finish_reason": "length"}]
+            })))
+            .mount(&server)
+            .await;
+        let resp = provider
+            .complete(CompleteRequest {
+                messages: vec![Message::user("x")],
+                ..Default::default()
+            })
+            .await
+            .expect("ok");
+        assert_eq!(resp.content, "{\"partial\":");
+    }
+
+    #[test]
+    fn complete_warns_when_finish_reason_is_length() {
+        // The `length` warning is the operator's signal that the
+        // output cap truncated the reply; capture the log to prove
+        // it fires (and names the model).
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        let content = with_default(subscriber, || {
+            let runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let server = MockServer::start().await;
+                let provider =
+                    OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": {"content": "{\"partial\":"}, "finish_reason": "length"}]
+                    })))
+                    .mount(&server)
+                    .await;
+                provider
+                    .complete(CompleteRequest {
+                        messages: vec![Message::user("x")],
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("ok")
+                    .content
+            })
+        });
+        assert_eq!(content, "{\"partial\":");
+        let captured = events.lock().expect("events lock");
+        // The capture sees every event on this thread, including
+        // reqwest/hyper connection chatter at TRACE/DEBUG; only
+        // this crate's warnings are the signal under test.
+        let warnings: Vec<&CapturedEvent> = captured
+            .iter()
+            .filter(|event| event.level <= Level::WARN && event.target.starts_with("ar_llm"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one ar_llm warning, got {warnings:?} (all captured: {captured:?})"
+        );
+        let event = warnings.first().expect("one warning");
+        let message = event.field("message").unwrap_or_default();
+        assert!(message.contains("finish_reason=length"), "{message}");
+        assert_eq!(event.field("model"), Some("qwen2.5"));
+    }
+
+    #[tokio::test]
+    async fn complete_omits_reasoning_when_not_configured() {
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+        let body = captured_chat_body(&server, &provider).await;
+        assert!(
+            body.get("reasoning").is_none(),
+            "reasoning must be omitted: {body}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "the json! numbers are the untyped JSON token counts the assertions expect on \
+                  the wire; suffixes would trip the literal-suffix lints instead"
+    )]
+    async fn complete_applies_default_max_tokens_when_request_has_none() {
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5")
+            .expect("provider")
+            .with_default_max_tokens(Some(512));
+        let body = captured_chat_body(&server, &provider).await;
+        assert_eq!(
+            body.get("max_tokens"),
+            Some(&serde_json::json!(512)),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "the json! numbers are the untyped JSON token counts the assertions expect on \
+                  the wire; suffixes would trip the literal-suffix lints instead"
+    )]
+    async fn complete_keeps_caller_max_tokens_over_provider_default() {
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5")
+            .expect("provider")
+            .with_default_max_tokens(Some(512));
+        let body = captured_chat_body_for(
+            &server,
+            &provider,
+            CompleteRequest {
+                messages: vec![Message::user("x")],
+                max_tokens: Some(64),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            body.get("max_tokens"),
+            Some(&serde_json::json!(64)),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_omits_max_tokens_when_neither_request_nor_default_set() {
+        let server = MockServer::start().await;
+        let provider = OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+        let body = captured_chat_body(&server, &provider).await;
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens must be omitted: {body}"
         );
     }
 }
