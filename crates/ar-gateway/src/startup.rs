@@ -1546,6 +1546,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
             "LLM_CHEAP_MAX_TOKENS set; cheap completions are capped by default"
         );
     }
+    warn_if_reasoning_cap_starves_thinking(reasoning_effort, reasoning_max_tokens);
 
     // Validated here so a typo fails startup instead of silently
     // reviewing in English; ar-prompts reads the same variable when
@@ -2269,6 +2270,39 @@ fn parse_llm_max_tokens(name: &str, raw: Option<&str>) -> Result<Option<u32>> {
     }
 }
 
+/// Reasoning-tier completion cap below which a thinking budget can
+/// starve the review body; see
+/// [`warn_if_reasoning_cap_starves_thinking`].
+const REASONING_CAP_THINKING_FLOOR: u32 = 4096;
+
+/// Warn when `LLM_REASONING_EFFORT` and a small
+/// `LLM_REASONING_MAX_TOKENS` are combined. On OpenRouter /
+/// Anthropic the thinking budget is carved out of `max_tokens`, so
+/// a cap under [`REASONING_CAP_THINKING_FLOOR`] can leave too
+/// little room for the review JSON itself. A truncated review does
+/// not fail open: the self-heal loop retries against the same cap
+/// and the review fails, so surface the combination at startup
+/// rather than at the first failed review.
+fn warn_if_reasoning_cap_starves_thinking(
+    effort: Option<ReasoningEffort>,
+    max_tokens: Option<u32>,
+) {
+    let (Some(effort), Some(cap)) = (effort, max_tokens) else {
+        return;
+    };
+    if cap >= REASONING_CAP_THINKING_FLOOR {
+        return;
+    }
+    tracing::warn!(
+        effort = effort.as_str(),
+        cap,
+        "LLM_REASONING_MAX_TOKENS is small for the configured LLM_REASONING_EFFORT: \
+         on OpenRouter/Anthropic the thinking budget is carved out of max_tokens, so \
+         the cap can starve the review JSON and fail reviews through the self-heal \
+         retry loop; raise the cap or lower the effort"
+    );
+}
+
 /// Trim an optional CI action token and reject invalid configured values.
 fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     let Some(raw_token) = raw else {
@@ -2379,6 +2413,52 @@ mod tests {
         assert_eq!(events.len(), 1, "expected one event, got {events:?}");
         assert_eq!(events[0].level, tracing::Level::INFO, "{events:?}");
         assert_eq!(events[0].field("message"), Some("git OK"));
+    }
+
+    /// Events logged by [`warn_if_reasoning_cap_starves_thinking`]
+    /// for one effort / cap combination.
+    fn capture_thinking_budget_warning(
+        effort: Option<ReasoningEffort>,
+        max_tokens: Option<u32>,
+    ) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        with_default(subscriber, || {
+            warn_if_reasoning_cap_starves_thinking(effort, max_tokens);
+        });
+        let captured = events.lock().unwrap().clone();
+        captured
+    }
+
+    #[test]
+    fn startup_warns_when_reasoning_cap_can_starve_the_thinking_budget() {
+        let events = capture_thinking_budget_warning(Some(ReasoningEffort::High), Some(2048));
+        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+        let event = &events[0];
+        assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
+        let message = event.field("message").unwrap_or_default();
+        assert!(message.contains("thinking budget"), "{message}");
+        assert!(message.contains("self-heal"), "{message}");
+        assert_eq!(event.field("cap"), Some("2048"));
+    }
+
+    #[test]
+    fn startup_stays_quiet_when_the_thinking_budget_has_room() {
+        for (effort, cap) in [
+            (Some(ReasoningEffort::High), Some(4096)),
+            (Some(ReasoningEffort::High), Some(16_384)),
+            (Some(ReasoningEffort::High), None),
+            (None, Some(512)),
+            (None, None),
+        ] {
+            let events = capture_thinking_budget_warning(effort, cap);
+            assert!(
+                events.is_empty(),
+                "effort={effort:?} cap={cap:?} logged {events:?}"
+            );
+        }
     }
 
     /// One captured tracing event: its level and every field rendered
