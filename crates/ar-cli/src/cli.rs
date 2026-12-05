@@ -2,6 +2,7 @@
 //! bindings and their value parsers.
 
 use ar_index::{LearningsFilter, RepoScope};
+use ar_llm::ReasoningEffort;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -179,6 +180,16 @@ pub struct AgentcoreServeArgs {
         value_parser = parse_llm_omit_temperature
     )]
     pub llm_omit_temperature: bool,
+
+    /// Reasoning effort sent as `reasoning.effort` on every reasoning
+    /// chat request. Leave unset to send no `reasoning` block.
+    #[arg(long, env = "LLM_REASONING_EFFORT", value_parser = parse_llm_reasoning_effort)]
+    pub llm_reasoning_effort: Option<ReasoningEffort>,
+
+    /// Default completion token cap for reasoning chat requests that
+    /// do not set one. Leave unset for no cap.
+    #[arg(long, env = "LLM_REASONING_MAX_TOKENS", value_parser = parse_llm_reasoning_max_tokens)]
+    pub llm_reasoning_max_tokens: Option<u32>,
 
     /// DynamoDB table for durable AgentCore invocation idempotency.
     #[arg(
@@ -499,6 +510,16 @@ pub struct ReviewOnceArgs {
         value_parser = parse_llm_omit_temperature
     )]
     pub llm_omit_temperature: bool,
+
+    /// Reasoning effort sent as `reasoning.effort` on every reasoning
+    /// chat request. Leave unset to send no `reasoning` block.
+    #[arg(long, env = "LLM_REASONING_EFFORT", value_parser = parse_llm_reasoning_effort)]
+    pub llm_reasoning_effort: Option<ReasoningEffort>,
+
+    /// Default completion token cap for reasoning chat requests that
+    /// do not set one. Leave unset for no cap.
+    #[arg(long, env = "LLM_REASONING_MAX_TOKENS", value_parser = parse_llm_reasoning_max_tokens)]
+    pub llm_reasoning_max_tokens: Option<u32>,
 
     /// Print the rendered base LLM prompt and exit. Skips clone, RAG context,
     /// repo config loading, LLM calls, and posting. Useful for debugging prompt
@@ -838,10 +859,30 @@ pub struct BenchArgs {
     )]
     pub llm_omit_temperature: bool,
 
+    /// Reasoning effort sent as `reasoning.effort` on every reasoning
+    /// chat request. Leave unset to send no `reasoning` block.
+    #[arg(long, env = "LLM_REASONING_EFFORT", value_parser = parse_llm_reasoning_effort)]
+    pub llm_reasoning_effort: Option<ReasoningEffort>,
+
+    /// Default completion token cap for reasoning chat requests that
+    /// do not set one. Leave unset for no cap.
+    #[arg(long, env = "LLM_REASONING_MAX_TOKENS", value_parser = parse_llm_reasoning_max_tokens)]
+    pub llm_reasoning_max_tokens: Option<u32>,
+
     /// Optional cheap-tier model. When set, runs the verifier pass
     /// after the reasoning model and reports findings before/after.
     #[arg(long, env = "LLM_CHEAP_MODEL")]
     pub llm_cheap_model: Option<String>,
+
+    /// Reasoning effort sent as `reasoning.effort` on every cheap
+    /// chat request. Only used when a cheap model is configured.
+    #[arg(long, env = "LLM_CHEAP_EFFORT", value_parser = parse_llm_cheap_effort)]
+    pub llm_cheap_effort: Option<ReasoningEffort>,
+
+    /// Default completion token cap for cheap chat requests that do
+    /// not set one. Only used when a cheap model is configured.
+    #[arg(long, env = "LLM_CHEAP_MAX_TOKENS", value_parser = parse_llm_cheap_max_tokens)]
+    pub llm_cheap_max_tokens: Option<u32>,
 
     /// Print the final aggregate as one line of JSON instead of the
     /// human-readable table. Lets you pipe runs into a regression
@@ -993,6 +1034,45 @@ fn parse_llm_omit_temperature(raw: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         _ => Err("LLM_OMIT_TEMPERATURE takes true/false, yes/no, on/off, or 1/0".to_owned()),
     }
+}
+
+/// Parse a reasoning-effort value for the flag bound to `env_name`,
+/// accepting the wire names low / medium / high in any letter case.
+/// Anything else is rejected so a typo cannot silently drop the
+/// setting.
+fn parse_effort_value(raw: &str, env_name: &str) -> Result<ReasoningEffort, String> {
+    ReasoningEffort::from_wire_name(raw)
+        .ok_or_else(|| format!("{env_name} takes low, medium, or high"))
+}
+
+/// Parse `--llm-reasoning-effort` / `LLM_REASONING_EFFORT`.
+fn parse_llm_reasoning_effort(raw: &str) -> Result<ReasoningEffort, String> {
+    parse_effort_value(raw, "LLM_REASONING_EFFORT")
+}
+
+/// Parse `--llm-cheap-effort` / `LLM_CHEAP_EFFORT`.
+fn parse_llm_cheap_effort(raw: &str) -> Result<ReasoningEffort, String> {
+    parse_effort_value(raw, "LLM_CHEAP_EFFORT")
+}
+
+/// Parse a positive token cap for the flag bound to `env_name`. Zero
+/// and non-numeric values are rejected: a cap of zero would truncate
+/// every completion, which is never the intent.
+fn parse_token_cap_value(raw: &str, env_name: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(cap) if cap > 0 => Ok(cap),
+        _ => Err(format!("{env_name} takes a positive integer token count")),
+    }
+}
+
+/// Parse `--llm-reasoning-max-tokens` / `LLM_REASONING_MAX_TOKENS`.
+fn parse_llm_reasoning_max_tokens(raw: &str) -> Result<u32, String> {
+    parse_token_cap_value(raw, "LLM_REASONING_MAX_TOKENS")
+}
+
+/// Parse `--llm-cheap-max-tokens` / `LLM_CHEAP_MAX_TOKENS`.
+fn parse_llm_cheap_max_tokens(raw: &str) -> Result<u32, String> {
+    parse_token_cap_value(raw, "LLM_CHEAP_MAX_TOKENS")
 }
 
 /// Parse `--repo` as an `owner/repo` learning scope.
@@ -1253,6 +1333,101 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[test]
+    fn llm_reasoning_effort_flag_accepts_wire_names() {
+        assert_eq!(
+            review_once_with(&["--llm-reasoning-effort=High"])
+                .expect("parse")
+                .llm_reasoning_effort,
+            Some(ar_llm::ReasoningEffort::High)
+        );
+        assert_eq!(
+            review_once_with(&["--llm-reasoning-effort=low"])
+                .expect("parse")
+                .llm_reasoning_effort,
+            Some(ar_llm::ReasoningEffort::Low)
+        );
+        assert_eq!(
+            review_once_with(&[]).expect("parse").llm_reasoning_effort,
+            None
+        );
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[test]
+    fn llm_reasoning_effort_flag_rejects_garbage_naming_the_flag() {
+        let err = review_once_with(&["--llm-reasoning-effort=extreme"])
+            .expect_err("garbage must not parse");
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("--llm-reasoning-effort"), "{err}");
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[test]
+    fn llm_reasoning_max_tokens_flag_accepts_positive_and_rejects_zero() {
+        assert_eq!(
+            review_once_with(&["--llm-reasoning-max-tokens=8192"])
+                .expect("parse")
+                .llm_reasoning_max_tokens,
+            Some(8192)
+        );
+        assert_eq!(
+            review_once_with(&[]).expect("parse").llm_reasoning_max_tokens,
+            None
+        );
+        let err = review_once_with(&["--llm-reasoning-max-tokens=0"])
+            .expect_err("zero is not a positive cap");
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(
+            err.to_string().contains("--llm-reasoning-max-tokens"),
+            "{err}"
+        );
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "test code: panicking is how this test reports an unexpected variant or outcome"
+    )]
+    #[test]
+    fn llm_effort_and_cap_args_are_on_every_provider_building_command() {
+        use clap::CommandFactory as _;
+
+        let cmd = Cli::command();
+        let find_sub = |path: [&str; 2]| {
+            cmd.find_subcommand(path[0])
+                .and_then(|group| group.find_subcommand(path[1]))
+                .unwrap_or_else(|| panic!("missing subcommand {path:?}"))
+                .clone()
+        };
+        let assert_env = |sub: &clap::Command, id: &str, env: &str| {
+            let arg = sub
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap_or_else(|| panic!("{} lacks --{}", sub.get_name(), id.replace('_', "-")));
+            assert_eq!(arg.get_env().and_then(|value| value.to_str()), Some(env), "{id}");
+        };
+        for path in [["agentcore", "serve"], ["review", "once"], ["bench", "run"]] {
+            let sub = find_sub(path);
+            assert_env(&sub, "llm_reasoning_effort", "LLM_REASONING_EFFORT");
+            assert_env(&sub, "llm_reasoning_max_tokens", "LLM_REASONING_MAX_TOKENS");
+        }
+        // Only bench builds a cheap-tier provider, so only bench
+        // carries the cheap pair.
+        let bench = find_sub(["bench", "run"]);
+        assert_env(&bench, "llm_cheap_effort", "LLM_CHEAP_EFFORT");
+        assert_env(&bench, "llm_cheap_max_tokens", "LLM_CHEAP_MAX_TOKENS");
     }
 
     #[expect(

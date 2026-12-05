@@ -501,14 +501,18 @@ fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
             &args.llm_model,
         )
         .context("build reasoning provider")?
-        .with_omit_temperature(args.llm_omit_temperature),
+        .with_omit_temperature(args.llm_omit_temperature)
+        .with_reasoning_effort(args.llm_reasoning_effort)
+        .with_default_max_tokens(args.llm_reasoning_max_tokens),
     );
     let mut router = LlmRouter::new().with(ModelTier::Reasoning, reasoning);
     if let Some(cheap_model) = args.llm_cheap_model.as_deref() {
         let cheap = Arc::new(
             OpenAiProvider::new(&args.llm_base_url, args.llm_api_key.as_deref(), cheap_model)
                 .context("build cheap provider")?
-                .with_omit_temperature(args.llm_omit_temperature),
+                .with_omit_temperature(args.llm_omit_temperature)
+                .with_reasoning_effort(args.llm_cheap_effort)
+                .with_default_max_tokens(args.llm_cheap_max_tokens),
         );
         router = router.with(ModelTier::Cheap, cheap);
     }
@@ -1404,7 +1408,11 @@ mod tests {
             llm_api_key: None,
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
+            llm_reasoning_effort: None,
+            llm_reasoning_max_tokens: None,
             llm_cheap_model: None,
+            llm_cheap_effort: None,
+            llm_cheap_max_tokens: None,
             json: true,
             baseline: None,
             fail_on_regression: false,

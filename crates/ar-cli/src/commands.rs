@@ -19,7 +19,7 @@ use ar_forgejo::{
 };
 use ar_github::{GitHubAppJwt, InstallationTokenRequest, Permission};
 use ar_index::{LearningRecord, LearningsStore};
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{ModelTier, OpenAiProvider, ReasoningEffort, Router as LlmRouter};
 use ar_orchestrator::{
     run_review_job, InMemoryReviewHistory, InlineDispatcher, JobDispatcher, ReviewHistory,
     ReviewJob,
@@ -776,6 +776,8 @@ fn build_agentcore_serve_config(
                 args.llm_api_key.as_deref(),
                 &args.llm_model,
                 args.llm_omit_temperature,
+                args.llm_reasoning_effort,
+                args.llm_reasoning_max_tokens,
             )?;
             let host: Arc<dyn ReviewHost> = Arc::<Client>::clone(&forgejo);
             let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm));
@@ -812,6 +814,8 @@ fn build_agentcore_serve_config(
                 args.llm_api_key.as_deref(),
                 &args.llm_model,
                 args.llm_omit_temperature,
+                args.llm_reasoning_effort,
+                args.llm_reasoning_max_tokens,
             )?;
             let github_handler: Arc<dyn InvocationHandler> =
                 Arc::new(GitHubAgentcoreSemanticReviewHandler {
@@ -838,17 +842,23 @@ fn build_agentcore_serve_config(
 
 /// Build a router with only the reasoning tier. `omit_temperature`
 /// carries `--llm-omit-temperature` / `LLM_OMIT_TEMPERATURE`, which
-/// `OpenAI` reasoning models need because they reject `temperature`.
+/// `OpenAI` reasoning models need because they reject `temperature`;
+/// `reasoning_effort` and `reasoning_max_tokens` carry the matching
+/// per-tier effort / cap settings.
 fn build_reasoning_llm(
     llm_base_url: &str,
     llm_api_key: Option<&str>,
     llm_model: &str,
     omit_temperature: bool,
+    reasoning_effort: Option<ReasoningEffort>,
+    reasoning_max_tokens: Option<u32>,
 ) -> Result<Arc<LlmRouter>> {
     let provider = Arc::new(
         OpenAiProvider::new(llm_base_url, llm_api_key, llm_model)
             .context("build reasoning LLM provider")?
-            .with_omit_temperature(omit_temperature),
+            .with_omit_temperature(omit_temperature)
+            .with_reasoning_effort(reasoning_effort)
+            .with_default_max_tokens(reasoning_max_tokens),
     );
     Ok(Arc::new(
         LlmRouter::new().with(ModelTier::Reasoning, provider),
@@ -978,6 +988,8 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
         args.llm_api_key.as_deref(),
         &args.llm_model,
         args.llm_omit_temperature,
+        args.llm_reasoning_effort,
+        args.llm_reasoning_max_tokens,
     )?;
 
     let job = ReviewJob {
@@ -2030,7 +2042,7 @@ mod tests {
     #[tokio::test]
     async fn reasoning_llm_omits_temperature_when_configured() {
         let server = MockServer::start().await;
-        let llm = build_reasoning_llm(&server.uri(), None, "gpt-5.1", true).expect("router");
+        let llm = build_reasoning_llm(&server.uri(), None, "gpt-5.1", true, None, None).expect("router");
         let body = reasoning_chat_body(&server, &llm).await;
         assert!(body.get("temperature").is_none(), "{body}");
     }
@@ -2046,7 +2058,7 @@ mod tests {
     #[tokio::test]
     async fn reasoning_llm_keeps_caller_temperature_by_default() {
         let server = MockServer::start().await;
-        let llm = build_reasoning_llm(&server.uri(), None, "qwen2.5", false).expect("router");
+        let llm = build_reasoning_llm(&server.uri(), None, "qwen2.5", false, None, None).expect("router");
         let body = reasoning_chat_body(&server, &llm).await;
         assert_eq!(
             body.get("temperature"),
@@ -2073,6 +2085,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: None,
@@ -2109,6 +2123,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: None,
@@ -2157,6 +2173,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: None,
@@ -2227,6 +2245,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: None,
@@ -2331,6 +2351,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: Some("agentcore-idempotency".to_owned()),
                 idempotency_ttl_secs: 900,
                 history_dynamodb_table: None,
@@ -2366,6 +2388,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: Some("agentcore-history".to_owned()),
@@ -2401,6 +2425,8 @@ mod tests {
                 llm_api_key: None,
                 llm_model: "review-model".to_owned(),
                 llm_omit_temperature: false,
+                llm_reasoning_effort: None,
+                llm_reasoning_max_tokens: None,
                 idempotency_dynamodb_table: None,
                 idempotency_ttl_secs: 86_400,
                 history_dynamodb_table: None,
