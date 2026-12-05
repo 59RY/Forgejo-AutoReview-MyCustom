@@ -163,8 +163,9 @@ impl OpenAiProvider {
     /// `OpenRouter`) use it to size the model's thinking budget;
     /// other backends ignore the field. Unset by default so requests
     /// carry no `reasoning` block at all. While an effort is set,
-    /// `temperature` is omitted from chat requests as well: extended
-    /// thinking rejects any non-default temperature.
+    /// `temperature` is omitted from chat requests as well, as a
+    /// precaution: some backends or routes may reject a non-default
+    /// temperature while thinking is enabled.
     #[inline]
     #[must_use = "the builder returns the configured provider; dropping it discards the setting"]
     pub const fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
@@ -179,9 +180,10 @@ impl LlmProvider for OpenAiProvider {
     async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, Error> {
         let mut body = ChatRequest::from_request(&self.chat_model, &req);
         // A configured effort implies extended thinking (Anthropic
-        // models via OpenRouter), and thinking rejects any
-        // non-default temperature — so effort drops `temperature`
-        // too, in addition to the explicit omit flag.
+        // models via OpenRouter); some backends or routes may
+        // reject a non-default temperature while thinking is
+        // enabled, so effort drops `temperature` too as a
+        // precaution, in addition to the explicit omit flag.
         if self.omit_temperature || self.reasoning_effort.is_some() {
             body.temperature = None;
         }
@@ -520,8 +522,92 @@ fn role_str(role: Role) -> &'static str {
 )]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
+    use core::fmt;
+    use std::sync::Mutex;
+    use tokio::runtime::Builder;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Level, Metadata, Subscriber};
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// One captured tracing event: its level and every field
+    /// rendered as a string (the message under `message`).
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        fields: Vec<(String, String)>,
+        level: Level,
+    }
+
+    impl CapturedEvent {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|entry| entry.0 == name)
+                .map(|entry| entry.1.as_str())
+        }
+    }
+
+    /// Records every event's level and fields, for log assertions.
+    struct CapturingSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = FieldVisitor::default();
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(CapturedEvent {
+                    fields: visitor.fields,
+                    level: *event.metadata().level(),
+                });
+        }
+
+        fn exit(&self, _span: &Id) {}
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+    }
+
+    #[derive(Default)]
+    struct FieldVisitor {
+        fields: Vec<(String, String)>,
+    }
+
+    impl Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.fields.push((
+                field.name().to_owned(),
+                format!("{value:?}").trim_matches('"').to_owned(),
+            ));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields
+                .push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.fields
+                .push((field.name().to_owned(), value.to_string()));
+        }
+    }
 
     #[test]
     fn subpath_base_url_keeps_path_when_joined() {
@@ -904,9 +990,10 @@ mod tests {
     #[tokio::test]
     async fn complete_omits_temperature_when_reasoning_effort_configured() {
         // Effort implies extended thinking on Anthropic models (via
-        // OpenRouter), and thinking rejects any non-default
-        // temperature — so a configured effort drops the caller's
-        // temperature even without LLM_OMIT_TEMPERATURE.
+        // OpenRouter); some routes may reject a non-default
+        // temperature while thinking is enabled, so a configured
+        // effort drops the caller's temperature as a precaution,
+        // even without LLM_OMIT_TEMPERATURE.
         let server = MockServer::start().await;
         let provider = OpenAiProvider::new(&server.uri(), None, "claude-sonnet-4-5")
             .expect("provider")
@@ -946,6 +1033,51 @@ mod tests {
             .await
             .expect("ok");
         assert_eq!(resp.content, "{\"partial\":");
+    }
+
+    #[test]
+    fn complete_warns_when_finish_reason_is_length() {
+        // The `length` warning is the operator's signal that the
+        // output cap truncated the reply; capture the log to prove
+        // it fires (and names the model).
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        let content = with_default(subscriber, || {
+            let runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let server = MockServer::start().await;
+                let provider =
+                    OpenAiProvider::new(&server.uri(), None, "qwen2.5").expect("provider");
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": {"content": "{\"partial\":"}, "finish_reason": "length"}]
+                    })))
+                    .mount(&server)
+                    .await;
+                provider
+                    .complete(CompleteRequest {
+                        messages: vec![Message::user("x")],
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("ok")
+                    .content
+            })
+        });
+        assert_eq!(content, "{\"partial\":");
+        let captured = events.lock().expect("events lock");
+        assert_eq!(captured.len(), 1, "expected one event, got {captured:?}");
+        let event = captured.first().expect("one event");
+        assert_eq!(event.level, Level::WARN, "{event:?}");
+        let message = event.field("message").unwrap_or_default();
+        assert!(message.contains("finish_reason=length"), "{message}");
+        assert_eq!(event.field("model"), Some("qwen2.5"));
     }
 
     #[tokio::test]
