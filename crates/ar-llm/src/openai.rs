@@ -905,7 +905,11 @@ mod tests {
             .expect("provider")
             .with_default_max_tokens(Some(512));
         let body = captured_chat_body(&server, &provider).await;
-        assert_eq!(body.get("max_tokens"), Some(&serde_json::json!(512)), "{body}");
+        assert_eq!(
+            body.get("max_tokens"),
+            Some(&serde_json::json!(512)),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -929,7 +933,11 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(body.get("max_tokens"), Some(&serde_json::json!(64)), "{body}");
+        assert_eq!(
+            body.get("max_tokens"),
+            Some(&serde_json::json!(64)),
+            "{body}"
+        );
     }
 
     #[tokio::test]

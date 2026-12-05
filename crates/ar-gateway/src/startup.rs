@@ -2244,9 +2244,11 @@ fn parse_llm_omit_temperature(raw: Option<&str>) -> Result<bool> {
 fn parse_llm_effort(name: &str, raw: Option<&str>) -> Result<Option<ReasoningEffort>> {
     match raw {
         None => Ok(None),
-        Some(value) => ReasoningEffort::from_wire_name(value).map(Some).ok_or_else(|| {
-            anyhow::anyhow!("{name} has an unrecognized value; use low, medium, or high")
-        }),
+        Some(value) => ReasoningEffort::from_wire_name(value)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("{name} has an unrecognized value; use low, medium, or high")
+            }),
     }
 }
 
@@ -3422,8 +3424,7 @@ mod tests {
     #[test]
     fn llm_effort_accepts_wire_names_and_rejects_garbage() {
         assert_eq!(
-            parse_llm_effort("LLM_REASONING_EFFORT", Some(" High "))
-                .expect("wire name parses"),
+            parse_llm_effort("LLM_REASONING_EFFORT", Some(" High ")).expect("wire name parses"),
             Some(ReasoningEffort::High)
         );
         assert_eq!(

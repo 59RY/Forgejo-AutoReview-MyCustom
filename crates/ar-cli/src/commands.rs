@@ -2042,7 +2042,8 @@ mod tests {
     #[tokio::test]
     async fn reasoning_llm_omits_temperature_when_configured() {
         let server = MockServer::start().await;
-        let llm = build_reasoning_llm(&server.uri(), None, "gpt-5.1", true, None, None).expect("router");
+        let llm =
+            build_reasoning_llm(&server.uri(), None, "gpt-5.1", true, None, None).expect("router");
         let body = reasoning_chat_body(&server, &llm).await;
         assert!(body.get("temperature").is_none(), "{body}");
     }
@@ -2058,7 +2059,8 @@ mod tests {
     #[tokio::test]
     async fn reasoning_llm_keeps_caller_temperature_by_default() {
         let server = MockServer::start().await;
-        let llm = build_reasoning_llm(&server.uri(), None, "qwen2.5", false, None, None).expect("router");
+        let llm =
+            build_reasoning_llm(&server.uri(), None, "qwen2.5", false, None, None).expect("router");
         let body = reasoning_chat_body(&server, &llm).await;
         assert_eq!(
             body.get("temperature"),

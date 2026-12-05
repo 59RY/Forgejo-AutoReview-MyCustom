@@ -1384,7 +1384,9 @@ mod tests {
             Some(8192)
         );
         assert_eq!(
-            review_once_with(&[]).expect("parse").llm_reasoning_max_tokens,
+            review_once_with(&[])
+                .expect("parse")
+                .llm_reasoning_max_tokens,
             None
         );
         let err = review_once_with(&["--llm-reasoning-max-tokens=0"])
@@ -1416,7 +1418,11 @@ mod tests {
                 .get_arguments()
                 .find(|arg| arg.get_id() == id)
                 .unwrap_or_else(|| panic!("{} lacks --{}", sub.get_name(), id.replace('_', "-")));
-            assert_eq!(arg.get_env().and_then(|value| value.to_str()), Some(env), "{id}");
+            assert_eq!(
+                arg.get_env().and_then(|value| value.to_str()),
+                Some(env),
+                "{id}"
+            );
         };
         for path in [["agentcore", "serve"], ["review", "once"], ["bench", "run"]] {
             let sub = find_sub(path);

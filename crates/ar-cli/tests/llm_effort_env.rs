@@ -90,11 +90,7 @@ fn shipped_fixture() -> PathBuf {
 #[tokio::test]
 async fn env_effort_reaches_bench_requests_as_reasoning_block() -> TestResult {
     let server = mock_llm().await;
-    let output = run_bench(
-        server.uri(),
-        vec![("LLM_REASONING_EFFORT", Some("high"))],
-    )
-    .await?;
+    let output = run_bench(server.uri(), vec![("LLM_REASONING_EFFORT", Some("high"))]).await?;
     let bodies = chat_bodies(&server).await;
     assert!(
         !bodies.is_empty(),
