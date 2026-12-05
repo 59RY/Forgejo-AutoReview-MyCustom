@@ -9,6 +9,42 @@ pub enum ModelTier {
     Reasoning,
 }
 
+/// Reasoning effort requested from the provider on chat completions,
+/// sent as the `reasoning.effort` field. Backends that do not support
+/// reasoning models ignore it. Serializes lowercase (`low` / `medium`
+/// / `high`) to match the wire vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    High,
+    Low,
+    Medium,
+}
+
+impl ReasoningEffort {
+    /// Wire name of this effort level (`low` / `medium` / `high`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+            Self::Medium => "medium",
+        }
+    }
+
+    /// Parse a wire name, tolerating surrounding whitespace and any
+    /// letter case, so operator-supplied env values like `High` work.
+    #[inline]
+    pub fn from_wire_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

@@ -30,7 +30,7 @@ pub use crate::{
     openai::OpenAiProvider,
     router::Router,
     types::{
-        CompleteRequest, CompleteResponse, Error, LlmProvider, Message, ModelTier, ResponseFormat,
-        Role,
+        CompleteRequest, CompleteResponse, Error, LlmProvider, Message, ModelTier, ReasoningEffort,
+        ResponseFormat, Role,
     },
 };
