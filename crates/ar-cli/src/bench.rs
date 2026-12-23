@@ -12,7 +12,9 @@
 use crate::cli::BenchArgs;
 use alloc::sync::Arc;
 use anyhow::{Context as _, Result};
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{
+    warn_if_reasoning_cap_starves_thinking, ModelTier, OpenAiProvider, Router as LlmRouter,
+};
 use ar_prompts::ReviewOutput;
 use ar_prompts::{
     fence_nonce, japanese_output_enabled, process_nonce_salt, render_review_prompt,
@@ -494,6 +496,10 @@ fn is_regular_json_file(file_type: fs::FileType, path: &Path) -> bool {
 /// Router with the reasoning tier and, when configured, the cheap
 /// verifier tier.
 fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
+    warn_if_reasoning_cap_starves_thinking(
+        args.llm_reasoning_effort,
+        args.llm_reasoning_max_tokens,
+    );
     let reasoning = Arc::new(
         OpenAiProvider::new(
             &args.llm_base_url,
@@ -501,14 +507,18 @@ fn build_router(args: &BenchArgs) -> Result<LlmRouter> {
             &args.llm_model,
         )
         .context("build reasoning provider")?
-        .with_omit_temperature(args.llm_omit_temperature),
+        .with_omit_temperature(args.llm_omit_temperature)
+        .with_reasoning_effort(args.llm_reasoning_effort)
+        .with_default_max_tokens(args.llm_reasoning_max_tokens),
     );
     let mut router = LlmRouter::new().with(ModelTier::Reasoning, reasoning);
     if let Some(cheap_model) = args.llm_cheap_model.as_deref() {
         let cheap = Arc::new(
             OpenAiProvider::new(&args.llm_base_url, args.llm_api_key.as_deref(), cheap_model)
                 .context("build cheap provider")?
-                .with_omit_temperature(args.llm_omit_temperature),
+                .with_omit_temperature(args.llm_omit_temperature)
+                .with_reasoning_effort(args.llm_cheap_effort)
+                .with_default_max_tokens(args.llm_cheap_max_tokens),
         );
         router = router.with(ModelTier::Cheap, cheap);
     }
@@ -1404,7 +1414,11 @@ mod tests {
             llm_api_key: None,
             llm_model: llm_model.into(),
             llm_omit_temperature: false,
+            llm_reasoning_effort: None,
+            llm_reasoning_max_tokens: None,
             llm_cheap_model: None,
+            llm_cheap_effort: None,
+            llm_cheap_max_tokens: None,
             json: true,
             baseline: None,
             fail_on_regression: false,

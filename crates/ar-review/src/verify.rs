@@ -514,6 +514,26 @@ mod tests {
         clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
+    async fn keeps_all_findings_on_truncated_verifier_output() {
+        // A cheap-tier completion cap (LLM_CHEAP_MAX_TOKENS) can cut
+        // the reply mid-JSON. That must land on the same fail-open
+        // path as any other malformed output: the verdicts that did
+        // arrive — including a drop — are unusable as a whole, so
+        // every finding is kept.
+        let truncated = r#"{"verdicts":[{"finding_index": 0, "keep": false}, {"finding_in"#;
+        let provider = Arc::new(CannedProvider(Mutex::new(Some(truncated.into()))));
+        let router = Router::new().with(ModelTier::Cheap, provider);
+        let result = verify_findings(&router, out(2), &test_diff())
+            .await
+            .expect("ok");
+        assert_eq!(result.findings.len(), 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
+    )]
     async fn missing_finding_indices_are_kept_implicitly() {
         // The verifier doesn't mention finding 1 — it gets kept.
         let json = r#"{"verdicts":[{"finding_index": 0, "keep": false}]}"#;

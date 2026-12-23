@@ -16,7 +16,10 @@ use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
 };
-use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_llm::{
+    warn_if_reasoning_cap_starves_thinking, ModelTier, OpenAiProvider, ReasoningEffort,
+    Router as LlmRouter,
+};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
@@ -97,6 +100,10 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "LLM_EMBEDDING_BASE_URL",
     "LLM_EMBEDDING_API_KEY",
     "LLM_OMIT_TEMPERATURE",
+    "LLM_REASONING_EFFORT",
+    "LLM_CHEAP_EFFORT",
+    "LLM_REASONING_MAX_TOKENS",
+    "LLM_CHEAP_MAX_TOKENS",
     "AR_JAPANESE_OUTPUT",
     "AR_SUPPRESS_QUEUE_ACK",
     "AR_EMBED_INPUT_CAP_BYTES",
@@ -1498,6 +1505,52 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         tracing::info!("LLM_OMIT_TEMPERATURE set; chat requests omit temperature");
     }
 
+    // Per-tier reasoning effort and completion caps, parsed here so a
+    // typo fails startup even when the tier it belongs to is disabled.
+    // Unset leaves the provider defaults untouched: no `reasoning`
+    // block and no cap are sent.
+    let reasoning_effort = parse_llm_effort(
+        "LLM_REASONING_EFFORT",
+        read_non_empty_env("LLM_REASONING_EFFORT").as_deref(),
+    )?;
+    let reasoning_max_tokens = parse_llm_max_tokens(
+        "LLM_REASONING_MAX_TOKENS",
+        read_non_empty_env("LLM_REASONING_MAX_TOKENS").as_deref(),
+    )?;
+    let cheap_effort = parse_llm_effort(
+        "LLM_CHEAP_EFFORT",
+        read_non_empty_env("LLM_CHEAP_EFFORT").as_deref(),
+    )?;
+    let cheap_max_tokens = parse_llm_max_tokens(
+        "LLM_CHEAP_MAX_TOKENS",
+        read_non_empty_env("LLM_CHEAP_MAX_TOKENS").as_deref(),
+    )?;
+    if let Some(effort) = reasoning_effort {
+        tracing::info!(
+            effort = effort.as_str(),
+            "LLM_REASONING_EFFORT set; reasoning requests carry reasoning.effort"
+        );
+    }
+    if let Some(cap) = reasoning_max_tokens {
+        tracing::info!(
+            cap,
+            "LLM_REASONING_MAX_TOKENS set; reasoning completions are capped by default"
+        );
+    }
+    if let Some(effort) = cheap_effort {
+        tracing::info!(
+            effort = effort.as_str(),
+            "LLM_CHEAP_EFFORT set; cheap requests carry reasoning.effort"
+        );
+    }
+    if let Some(cap) = cheap_max_tokens {
+        tracing::info!(
+            cap,
+            "LLM_CHEAP_MAX_TOKENS set; cheap completions are capped by default"
+        );
+    }
+    warn_if_reasoning_cap_starves_thinking(reasoning_effort, reasoning_max_tokens);
+
     // Validated here so a typo fails startup instead of silently
     // reviewing in English; ar-prompts reads the same variable when
     // rendering each review's system prompt.
@@ -1523,7 +1576,9 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     let reasoning_provider = Arc::new(
         OpenAiProvider::new(&llm_base, llm_api_key.as_deref(), &reasoning_model)
             .context("reasoning LLM provider")?
-            .with_omit_temperature(omit_temperature),
+            .with_omit_temperature(omit_temperature)
+            .with_reasoning_effort(reasoning_effort)
+            .with_default_max_tokens(reasoning_max_tokens),
     );
     let mut router = LlmRouter::new().with(ModelTier::Reasoning, reasoning_provider);
 
@@ -1564,7 +1619,9 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         let provider = Arc::new(
             OpenAiProvider::new(&cheap_base, cheap_key.as_deref(), &cheap_model)
                 .context("cheap LLM provider")?
-                .with_omit_temperature(omit_temperature),
+                .with_omit_temperature(omit_temperature)
+                .with_reasoning_effort(cheap_effort)
+                .with_default_max_tokens(cheap_max_tokens),
         );
         router = router.with(ModelTier::Cheap, provider);
         tracing::info!(model = %cheap_model, "cheap tier configured");
@@ -2183,6 +2240,39 @@ fn parse_llm_omit_temperature(raw: Option<&str>) -> Result<bool> {
     }
 }
 
+/// Parse a per-tier reasoning-effort env var (`LLM_REASONING_EFFORT` /
+/// `LLM_CHEAP_EFFORT`, already read through [`read_non_empty_env`], so
+/// `None` means unset or blank). Unlike [`parse_env`], an unrecognised
+/// value fails startup: silently dropping it would leave the operator
+/// paying for a different effort than the one they configured.
+fn parse_llm_effort(name: &str, raw: Option<&str>) -> Result<Option<ReasoningEffort>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => ReasoningEffort::from_wire_name(value)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("{name} has an unrecognized value; use low, medium, or high")
+            }),
+    }
+}
+
+/// Parse a per-tier completion-cap env var (`LLM_REASONING_MAX_TOKENS`
+/// / `LLM_CHEAP_MAX_TOKENS`, already read through
+/// [`read_non_empty_env`]). The cap must be a positive integer;
+/// anything else fails startup for the same reason as
+/// [`parse_llm_effort`].
+fn parse_llm_max_tokens(name: &str, raw: Option<&str>) -> Result<Option<u32>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    match value.trim().parse::<u32>() {
+        Ok(cap) if cap > 0 => Ok(Some(cap)),
+        _ => anyhow::bail!(
+            "{name} must be a positive integer token count; omit it to leave completions uncapped"
+        ),
+    }
+}
+
 /// Trim an optional CI action token and reject invalid configured values.
 fn validate_ci_review_token(raw: Option<String>) -> Result<Option<String>> {
     let Some(raw_token) = raw else {
@@ -2293,6 +2383,61 @@ mod tests {
         assert_eq!(events.len(), 1, "expected one event, got {events:?}");
         assert_eq!(events[0].level, tracing::Level::INFO, "{events:?}");
         assert_eq!(events[0].field("message"), Some("git OK"));
+    }
+
+    /// Events logged by [`warn_if_reasoning_cap_starves_thinking`]
+    /// for one effort / cap combination.
+    fn capture_thinking_budget_warning(
+        effort: Option<ReasoningEffort>,
+        max_tokens: Option<u32>,
+    ) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        with_default(subscriber, || {
+            warn_if_reasoning_cap_starves_thinking(effort, max_tokens);
+        });
+        let captured = events.lock().unwrap().clone();
+        captured
+    }
+
+    #[test]
+    fn startup_warns_when_reasoning_cap_can_starve_the_thinking_budget() {
+        // High effort leaves only ~20% of the cap for the answer, so
+        // even 8192 tokens estimate under the answer floor.
+        for cap in [2048, 8192] {
+            let events = capture_thinking_budget_warning(Some(ReasoningEffort::High), Some(cap));
+            assert_eq!(
+                events.len(),
+                1,
+                "cap={cap}: expected one event, got {events:?}"
+            );
+            let event = &events[0];
+            assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
+            let message = event.field("message").unwrap_or_default();
+            assert!(message.contains("thinking budget"), "{message}");
+            assert!(message.contains("self-heal"), "{message}");
+            assert_eq!(event.field("cap"), Some(cap.to_string().as_str()));
+        }
+    }
+
+    #[test]
+    fn startup_stays_quiet_when_the_thinking_budget_has_room() {
+        for (effort, cap) in [
+            (Some(ReasoningEffort::Medium), Some(0x4000)),
+            (Some(ReasoningEffort::High), Some(0x4000)),
+            (Some(ReasoningEffort::Low), Some(4096)),
+            (Some(ReasoningEffort::High), None),
+            (None, Some(512)),
+            (None, None),
+        ] {
+            let events = capture_thinking_budget_warning(effort, cap);
+            assert!(
+                events.is_empty(),
+                "effort={effort:?} cap={cap:?} logged {events:?}"
+            );
+        }
     }
 
     /// One captured tracing event: its level and every field rendered
@@ -3247,6 +3392,10 @@ mod tests {
         );
         source.insert("AR_GATEWAY_BARE", "true");
         source.insert("LLM_OMIT_TEMPERATURE", "true");
+        source.insert("LLM_REASONING_EFFORT", "high");
+        source.insert("LLM_CHEAP_EFFORT", "low");
+        source.insert("LLM_REASONING_MAX_TOKENS", "8192");
+        source.insert("LLM_CHEAP_MAX_TOKENS", "2048");
 
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(source.get(name).map(|value| (*value).to_owned()))
@@ -3275,6 +3424,18 @@ mod tests {
             Some(&"true"),
             "the inner gateway builds the providers, so it must see LLM_OMIT_TEMPERATURE"
         );
+        for (name, expected) in [
+            ("LLM_REASONING_EFFORT", "high"),
+            ("LLM_CHEAP_EFFORT", "low"),
+            ("LLM_REASONING_MAX_TOKENS", "8192"),
+            ("LLM_CHEAP_MAX_TOKENS", "2048"),
+        ] {
+            assert_eq!(
+                env.get(name),
+                Some(&expected),
+                "the inner gateway builds the providers, so it must see {name}"
+            );
+        }
         assert_eq!(
             env.get("LLM_API_KEY"),
             Some(&"llm-api-key-value-that-must-not-leak")
@@ -3317,6 +3478,51 @@ mod tests {
             message.contains("LLM_OMIT_TEMPERATURE") && message.contains("on/off"),
             "error must name the variable and the accepted values: {message}"
         );
+    }
+
+    #[test]
+    fn llm_effort_accepts_wire_names_and_rejects_garbage() {
+        assert_eq!(
+            parse_llm_effort("LLM_REASONING_EFFORT", Some(" High ")).expect("wire name parses"),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            parse_llm_effort("LLM_CHEAP_EFFORT", Some("low")).expect("wire name parses"),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            parse_llm_effort("LLM_CHEAP_EFFORT", None).expect("unset parses"),
+            None
+        );
+        let message = parse_llm_effort("LLM_CHEAP_EFFORT", Some("extreme"))
+            .expect_err("garbage must fail startup")
+            .to_string();
+        assert!(
+            message.contains("LLM_CHEAP_EFFORT") && message.contains("low, medium, or high"),
+            "error must name the variable and the accepted values: {message}"
+        );
+    }
+
+    #[test]
+    fn llm_max_tokens_accepts_positive_integers_and_rejects_garbage() {
+        assert_eq!(
+            parse_llm_max_tokens("LLM_REASONING_MAX_TOKENS", Some("8192"))
+                .expect("positive integer parses"),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_llm_max_tokens("LLM_CHEAP_MAX_TOKENS", None).expect("unset parses"),
+            None
+        );
+        for bad in ["0", "-1", "many"] {
+            let message = parse_llm_max_tokens("LLM_CHEAP_MAX_TOKENS", Some(bad))
+                .expect_err("invalid cap must fail startup")
+                .to_string();
+            assert!(
+                message.contains("LLM_CHEAP_MAX_TOKENS") && message.contains("positive"),
+                "error must name the variable and the constraint: {message}"
+            );
+        }
     }
 
     #[test]
